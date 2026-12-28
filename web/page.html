@@ -206,7 +206,9 @@ async function cpuVersion() {
     console.error(err);
     if (ask.get("on") === "gpu") { live = null; return stop(err); }
     if (ask.get("on") === "cpu") return;
-    ask.set("on", "cpu"); location.search = ask;
+    // A browser restarts a graphics process that died, so the card is worth one more try.
+    if (ask.has("again")) ask.set("on", "cpu"); else ask.set("again", 1);
+    location.search = ask;
   };
   let it = null;
   if (ask.get("on") !== "cpu") {

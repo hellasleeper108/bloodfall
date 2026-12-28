@@ -16,7 +16,9 @@ async function openCard(book, memory, fail) {
   const { STORAGE, UNIFORM, COPY_SRC, COPY_DST, MAP_READ } = GPUBufferUsage;
   const COMPUTE = GPUShaderStage.COMPUTE, SLOT = 256, SLOTS = 512;
   const names = Object.keys(book.kernels);
-  const kernels = await Promise.all(names.map(async name => {
+  // One at a time: NVIDIA's Linux driver sometimes crashes when asked to compile them side by side.
+  const kernels = [];
+  for (const name of names) {
     const k = book.kernels[name], n = k.buffers.length;
     const entries = k.buffers.map(([, write], binding) => ({ binding, visibility: COMPUTE, buffer: { type: write ? "storage" : "read-only-storage" } }));
     entries.push({ binding: n, visibility: COMPUTE, buffer: { type: "storage" } });
@@ -27,8 +29,8 @@ async function openCard(book, memory, fail) {
       label: name, layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }),
       compute: { module: device.createShaderModule({ label: name, code: k.code }), entryPoint: "main" },
     });
-    return { ...k, name, layout, pipeline, groups: new Map() };
-  }));
+    kernels.push({ ...k, name, layout, pipeline, groups: new Map() });
+  }
 
   const buffers = new Map();
   let next = 1;
