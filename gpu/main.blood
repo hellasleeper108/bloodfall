@@ -27,6 +27,20 @@ fn trouble() -> bool needs { bloodgpu.card.Card, std.sys.Stdio } {
     true
 }
 
+fn spelled(f: bloodgpu.flood.Flood) -> Vec<u8> {
+    let word: Vec<u8> = []
+    for i in 0..f.word_len { word.push(f.word[i]) }
+    word
+}
+
+/// How many drops break the rules. Always 0, or there is a bug.
+fn broken(f: bloodgpu.flood.Flood) -> u32 needs { bloodgpu.card.Card } {
+    let count: [u32; 1] = [0]
+    f.inspect()
+    bloodgpu.card.Card.get(mut count, f.broken)
+    count[0]
+}
+
 fn start() -> bool needs { bloodgpu.card.Card, std.sys.Stdio } {
     if bloodgpu.card.Card.open() == 0 { return true }
     let _ = trouble()
@@ -52,7 +66,7 @@ fn shot(args: Vec<str>) needs { bloodgpu.card.Card, std.sys.Stdio } fails { std.
     f.draw()
     let picture = Vec.filled<u32>(wide * high, 0)
     bloodgpu.card.Card.get(mut picture, f.pixels)
-    let broken = f.broken()
+    let broken = broken(f)
     if trouble() { return }
     std.sys.Stdio.eprintln("${f.n} drops, ${f.poured} poured, ${f.drained} drained, $broken broken")
     let ppm = std.bytes.Bytes.with_capacity(wide * high * 3 + 32)
@@ -82,7 +96,7 @@ fn bench(args: Vec<str>) needs { bloodgpu.card.Card, std.sys.Stdio } {
         for _ in 0..20 { f.draw() }
         bloodgpu.card.Card.wait()
         let t2 = std.perf.now_ns()
-        let broken = f.broken()
+        let broken = broken(f)
         if trouble() { return }
         let whole = f.poured == f.n + f.drained
         std.sys.Stdio.eprintln("${f.n} drops: step ${(t1 - t0) / 480000}us, picture ${(t2 - t1) / 20000}us, $broken broken, all counted $whole")
@@ -126,7 +140,7 @@ fn play(seconds: u64) needs { bloodgpu.card.Card, bloodgpu.card.Window, std.sys.
             if kind == 1 { return }
             if kind == 2 && code < 128 {
                 // After a pause, typing starts a new word.
-                let word: Vec<u8> = if typed == 0 || now - typed > 2500000000 { [] } else { f.word.clone() }
+                let word: Vec<u8> = if typed == 0 || now - typed > 2500000000 { [] } else { spelled(f) }
                 word.push(code.to_u8())
                 f.set_word(word)
                 typed = now
@@ -139,7 +153,7 @@ fn play(seconds: u64) needs { bloodgpu.card.Card, bloodgpu.card.Window, std.sys.
                 if code == LEFT { f.p.tilt = -0.8 }
                 if code == RIGHT { f.p.tilt = 0.8 }
                 if code == ERASE {
-                    let word = f.word.clone()
+                    let word = spelled(f)
                     let _ = word.pop() ?? 0
                     f.set_word(word)
                     typed = now

@@ -38,77 +38,211 @@
   <span id="meter">drag to pour, arrow keys tilt</span>
 </footer>
 <script>
+@CARD@
 const WASM = "@WASM@";
+const KERNELS = @KERNELS@;
 const $ = id => document.getElementById(id);
 const ask = new URLSearchParams(location.search);
-(async () => {
-  const bytes = Uint8Array.from(atob(WASM), c => c.charCodeAt(0));
-  const e = (await WebAssembly.instantiate(bytes, {})).instance.exports;
-  e.__wasm_call_ctors?.();
+const clamp = (x, low, high) => Math.min(Math.max(x, low), high);
+const bytes = Uint8Array.from(atob(WASM), c => c.charCodeAt(0));
 
-  // Memory is claimed once; Blood does everything with it from then on.
-  const PIXELS = 518400, claim = n => {
+function stop(err) {
+  $("stage").innerHTML = '<p id="error"></p>';
+  $("error").textContent = "Bloodfall could not start: " + err.message;
+  console.error(err);
+}
+
+// Both versions live in one module. Without a card, the functions it would supply are never called.
+async function load(card) {
+  const none = () => { throw new Error("no graphics card"); };
+  const module = await WebAssembly.compile(bytes);
+  const env = Object.fromEntries(WebAssembly.Module.imports(module).map(i => [i.name, card?.imports[i.name] ?? none]));
+  const e = (await WebAssembly.instantiate(module, { env })).exports;
+  e.__wasm_call_ctors?.();
+  const claim = n => {
     const p = e.blood_alloc(n, 16) >>> 0;
     if (!p) throw new Error("out of memory");
     return p;
   };
-  const world = claim(e.bf_world_size()), field = claim((PIXELS + 8) * 4), kept = claim((PIXELS + 1) * 4);
-  const out = claim(PIXELS * 4), text = claim(64);
-  const view = $("view"), pen = view.getContext("2d", { alpha: false });
-  const heights = [540, 450, 360, 270];
-  let grade = 0, W = 0, H = 0, span = 0, picture;
-
-  const setWord = s => {
+  const text = claim(64);
+  const write = s => {
     const b = new TextEncoder().encode(s).slice(0, 64);
     new Uint8Array(e.memory.buffer, text, b.length).set(b);
-    e.bf_word(world, text, b.length);
+    return [text, b.length];
   };
+  return { e, claim, write };
+}
+
+// ── On the graphics card: hundreds of thousands of drops ────────────────────────────────────────
+
+async function gpuVersion(fail) {
+  let e;
+  const card = await openCard(KERNELS, () => e.memory, fail);
+  if (!card) return null;
+  const mod = await load(card); e = mod.e;
+  const world = mod.claim(e.bf_flood_size()), view = $("view"), show = card.screen(view);
+  e.bf_flood_start(world);
+
+  // A slower card gets a coarser picture first, and then fewer drops.
+  let detail = 1, owed = 0, waiting = 0, delay = 0, slow = 0, box;
+  const fit = () => {
+    const sharp = Math.min(devicePixelRatio || 1, 2) * detail;
+    const w = box.width * sharp, h = box.height * sharp, shrink = Math.min(1, Math.sqrt(Math.min(card.largest, 9e6) / (w * h)));
+    view.width = Math.max(64, Math.floor(w * shrink)); view.height = Math.max(64, Math.floor(h * shrink));
+    e.bf_flood_fit(world, view.width, view.height);
+  };
+  const draw = () => show(e.bf_flood_draw(world));
+  return {
+    word: s => e.bf_flood_word(world, ...mod.write(s)),
+    liquid: i => e.bf_flood_liquid(world, i),
+    brush: (x, y, on) => e.bf_flood_brush(world, x, y, on),
+    tilt: x => e.bf_flood_tilt(world, x),
+    plug: () => e.bf_flood_plug(world),
+    count: () => e.bf_flood_count(world),
+    resize(size) {
+      const shape = clamp(size.width / size.height, 0.3, 2.4), tall = Math.min(size.height, size.width / shape);
+      box = { width: tall * shape, height: tall };
+      view.style.width = box.width + "px"; view.style.height = tall + "px";
+      fit(); draw();
+    },
+    frame(ms) {
+      owed = Math.min(owed + ms * 0.48, 12);
+      if (waiting >= 6) return false;
+      const steps = Math.floor(owed), t = performance.now();
+      owed -= steps;
+      e.bf_flood_run(world, steps); draw();
+      waiting++;
+      card.idle().then(() => {
+        waiting--;
+        delay += (performance.now() - t - delay) * 0.05;
+      }, () => {});
+      return true;
+    },
+    ease(rate) {
+      // Some browsers hold every page to 30 frames, and some are late to say that work is done.
+      // Only both together mean that the card is struggling.
+      slow = rate < 45 && delay > 14 ? slow + 1 : 0;
+      if (slow < 2) return;
+      slow = 0;
+      if (detail > 0.5) { detail *= 0.75; fit(); }
+      else e.bf_flood_most(world, Math.floor(e.bf_flood_count(world) * 0.8));
+    },
+    async still(frames) {
+      for (let left = frames * 8; left > 0; left -= 8) {
+        e.bf_flood_run(world, Math.min(left, 8));
+        if (left % 256 === 0) await card.idle();
+      }
+      draw();
+      const [broken] = await card.read(e.bf_flood_inspect(world), 1), trap = await card.trap();
+      return `${e.bf_flood_count(world)} drops, ${broken} broken, trap ${trap}, on ${card.about}`;
+    },
+    about: "graphics card",
+  };
+}
+
+// ── On the processor: a few thousand ────────────────────────────────────────────────────────────
+
+async function cpuVersion() {
+  const { e, claim, write } = await load(null);
+  const missing = navigator.gpu ? "" : ", no WebGPU here";
+  const PIXELS = 518400;
+  const world = claim(e.bf_world_size()), field = claim((PIXELS + 8) * 4), kept = claim((PIXELS + 1) * 4), out = claim(PIXELS * 4);
+  const view = $("view"), pen = view.getContext("2d", { alpha: false }), heights = [540, 450, 360, 270];
+  let grade = 0, W = 0, H = 0, span = 0, picture, owed = 0, word = "", liquid = 0;
   const resolve = () => {
     H = heights[grade];
     W = Math.min(Math.round(H * span / 100), Math.floor(PIXELS / H));
     view.width = W; view.height = H;
     picture = new ImageData(new Uint8ClampedArray(e.memory.buffer, out, W * H * 4), W, H);
   };
-  const fit = () => {
-    const box = $("stage").getBoundingClientRect();
-    if (box.width < 2 || box.height < 2) return;
-    const shape = Math.min(Math.max(box.width / box.height, 0.6), 2);
-    const tall = Math.min(box.height, box.width / shape);
-    view.style.height = tall + "px"; view.style.width = tall * shape + "px";
-    if (Math.abs(shape * 100 - span) > 0.5) {
-      span = shape * 100;
-      const liquid = [...$("liquids").children].findIndex(b => b.getAttribute("aria-pressed") === "true");
-      e.bf_reset(world, span, 1984);
-      setWord($("word").value);
-      choose(Math.max(liquid, 0));
-    }
-    resolve();
-  };
-  const choose = i => {
-    e.bf_liquid(world, i);
-    [...$("liquids").children].forEach((b, k) => {
-      b.setAttribute("aria-pressed", k === i);
-      if (k === i) document.documentElement.style.setProperty("--ink", b.dataset.ink);
-    });
-  };
   const draw = () => {
     if (picture.data.buffer !== e.memory.buffer) resolve();
     e.bf_render(world, field, PIXELS + 8, kept, PIXELS + 1, out, W * H, W, H);
     pen.putImageData(picture, 0, 0);
   };
+  let cost = 0;
+  return {
+    word: s => { word = s; e.bf_word(world, ...write(s)); },
+    liquid: i => { liquid = i; e.bf_liquid(world, i); },
+    brush: (x, y, on) => e.bf_brush(world, x * span, y * 100, on),
+    tilt: x => e.bf_tilt(world, x),
+    plug: () => e.bf_plug(world),
+    count: () => e.bf_count(world),
+    resize(size) {
+      const shape = clamp(size.width / size.height, 0.6, 2), tall = Math.min(size.height, size.width / shape);
+      view.style.height = tall + "px"; view.style.width = tall * shape + "px";
+      if (Math.abs(shape * 100 - span) > 0.5) {
+        span = shape * 100;
+        e.bf_reset(world, span, 1984);
+        e.bf_word(world, ...write(word)); e.bf_liquid(world, liquid);
+      }
+      resolve(); draw();
+    },
+    frame(ms) {
+      owed = Math.min(owed + ms * 0.06, 3);
+      if (owed < 1) return false;
+      const t = performance.now();
+      while (owed >= 1) { e.bf_step(world); owed--; }
+      draw();
+      cost += (performance.now() - t - cost) * 0.05;
+      return true;
+    },
+    ease() { if (cost > 13 && grade < heights.length - 1) { grade++; cost *= 0.7; resolve(); } },
+    async still(frames) {
+      for (let i = 0; i < frames; i++) e.bf_step(world);
+      draw();
+      return `${e.bf_count(world)} drops, lawful ${e.bf_lawful(world)}`;
+    },
+    about: "processor" + missing,
+  };
+}
 
+// ── The page ────────────────────────────────────────────────────────────────────────────────────
+
+(async () => {
+  // A canvas keeps the first kind of context it is given, so a failed start needs a new one.
+  let live = null;
+  const fail = err => {
+    console.error(err);
+    if (ask.get("on") === "gpu") { live = null; return stop(err); }
+    if (ask.get("on") === "cpu") return;
+    ask.set("on", "cpu"); location.search = ask;
+  };
+  let it = null;
+  if (ask.get("on") !== "cpu") {
+    try { it = await gpuVersion(fail); } catch (err) { return fail(err); }
+    if (!it && ask.get("on") === "gpu") throw new Error("this browser offers no graphics card");
+  }
+  it ??= await cpuVersion();
+
+  const view = $("view"), liquids = [...$("liquids").children];
+  const choose = i => {
+    it.liquid(i);
+    liquids.forEach((b, k) => {
+      b.setAttribute("aria-pressed", k === i);
+      if (k === i) document.documentElement.style.setProperty("--ink", b.dataset.ink);
+    });
+  };
+  const fit = () => {
+    const box = $("stage").getBoundingClientRect();
+    if (box.width >= 2 && box.height >= 2) it.resize(box);
+  };
   if (ask.has("word")) $("word").value = ask.get("word").slice(0, 12);
-  choose(+ask.get("liquid") || 0);
+  it.word($("word").value);
+  choose(clamp(+ask.get("liquid") || 0, 0, 3));
   fit();
-  new ResizeObserver(() => { fit(); draw(); }).observe($("stage"));
 
-  $("word").addEventListener("input", () => setWord($("word").value));
-  [...$("liquids").children].forEach((b, i) => b.addEventListener("click", () => choose(i)));
-  $("plug").addEventListener("click", () => e.bf_plug(world));
+  // ?t=600 draws frame 600 and stops, for stills.
+  if (ask.has("t")) { $("meter").textContent = await it.still(+ask.get("t")); return; }
+
+  new ResizeObserver(fit).observe($("stage"));
+  $("word").addEventListener("input", () => it.word($("word").value));
+  liquids.forEach((b, i) => b.addEventListener("click", () => choose(i)));
+  $("plug").addEventListener("click", () => it.plug());
 
   const aim = (ev, on) => {
     const r = view.getBoundingClientRect();
-    e.bf_brush(world, (ev.clientX - r.left) / r.width * span, (ev.clientY - r.top) / r.height * 100, on);
+    it.brush((ev.clientX - r.left) / r.width, (ev.clientY - r.top) / r.height, on);
   };
   view.addEventListener("pointerdown", ev => { view.setPointerCapture(ev.pointerId); aim(ev, 1); });
   view.addEventListener("pointermove", ev => { if (ev.buttons) aim(ev, 1); });
@@ -119,7 +253,7 @@ const ask = new URLSearchParams(location.search);
   addEventListener("keydown", ev => {
     if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
     if (ev.key === "ArrowLeft" || ev.key === "ArrowRight") {
-      if (document.activeElement !== $("word")) e.bf_tilt(world, ev.key === "ArrowLeft" ? -0.8 : 0.8);
+      if (document.activeElement !== $("word")) it.tilt(ev.key === "ArrowLeft" ? -0.8 : 0.8);
       return;
     }
     if (document.activeElement !== document.body) return;
@@ -129,43 +263,28 @@ const ask = new URLSearchParams(location.search);
     else return;
     ev.preventDefault();
     lastKey = performance.now();
-    setWord(box.value);
+    it.word(box.value);
   });
-  addEventListener("keyup", ev => { if (ev.key.startsWith("Arrow")) e.bf_tilt(world, 0); });
-  addEventListener("blur", () => { e.bf_tilt(world, 0); e.bf_brush(world, 0, 0, 0); });
+  addEventListener("keyup", ev => { if (ev.key.startsWith("Arrow")) it.tilt(0); });
+  addEventListener("blur", () => { it.tilt(0); it.brush(0, 0, 0); });
 
-  // ?t=600 draws frame 600 and stops, for stills.
-  if (ask.has("t")) {
-    for (let i = 0; i < +ask.get("t"); i++) e.bf_step(world);
-    draw();
-    $("meter").textContent = `${e.bf_count(world)} drops, lawful ${e.bf_lawful(world)}`;
-    return;
-  }
-
-  let before = performance.now(), owed = 0, spent = 0, frames = 0;
+  live = it;
+  let before = performance.now(), told = before, frames = 0;
   const tick = now => {
-    owed = Math.min(owed + (now - before) * 0.06, 3);
+    if (!live) return;
+    if (now - before > 500) { told = now; frames = 0; }  // the page was hidden
+    if (it.frame(Math.max(now - before, 0))) frames++;
     before = now;
-    const t = performance.now();
-    let moved = false;
-    while (owed >= 1) { e.bf_step(world); owed--; moved = true; }
-    if (moved) {
-      draw();
-      spent += performance.now() - t;
-      if (++frames === 45) {
-        const ms = spent / frames;
-        if (ms > 13 && grade < heights.length - 1) { grade++; resolve(); }
-        $("meter").textContent = `${e.bf_count(world)} drops, ${ms.toFixed(1)} ms a frame`;
-        spent = frames = 0;
-      }
+    if (now - told > 750) {
+      const rate = Math.round(frames * 1000 / (now - told));
+      $("meter").textContent = `${it.count().toLocaleString("en")} drops, ${rate} fps, ${it.about}`;
+      it.ease(rate);
+      told = now; frames = 0;
     }
     requestAnimationFrame(tick);
   };
   requestAnimationFrame(tick);
-})().catch(err => {
-  $("stage").innerHTML = '<p id="error"></p>';
-  $("error").textContent = "Bloodfall could not start: " + err.message;
-});
+})().catch(stop);
 </script>
 </body>
 </html>

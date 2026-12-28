@@ -1,0 +1,66 @@
+/// The browser's side of the GPU version. JavaScript owns the memory, one `Flood`, and `web/card.js`
+/// plays the graphics card. The module also holds `bloodfall.web`, for browsers without WebGPU.
+namespace bloodpage.web
+
+@export("bf_flood_size")
+pub fn size() -> u32 { std.mem.size_of<bloodgpu.flood.Flood>().to_u32() }
+
+@export("bf_flood_start")
+pub fn start(mut f: bloodgpu.flood.Flood) {
+    provide { bloodgpu.card.Card } { f = bloodgpu.flood.Flood.new() }
+}
+
+@export("bf_flood_fit")
+pub fn fit(mut f: bloodgpu.flood.Flood, wide: u32, high: u32) {
+    provide { bloodgpu.card.Card } { f.fit(wide.to_u64(), high.to_u64()) }
+}
+
+@export("bf_flood_run")
+pub fn run(mut f: bloodgpu.flood.Flood, steps: u32) {
+    provide { bloodgpu.card.Card } { f.run(steps.to_u64()) }
+}
+
+/// Draws, and returns the address of the picture.
+@export("bf_flood_draw")
+pub fn draw(f: bloodgpu.flood.Flood) -> u64 {
+    provide { bloodgpu.card.Card } { f.draw() }
+    f.pixels
+}
+
+/// Counts the drops that break the rules, and returns the address of the answer.
+@export("bf_flood_inspect")
+pub fn inspect(f: bloodgpu.flood.Flood) -> u64 {
+    provide { bloodgpu.card.Card } { f.inspect() }
+    f.broken
+}
+
+@export("bf_flood_word")
+pub fn word(mut f: bloodgpu.flood.Flood, text: [u8]) {
+    provide { bloodgpu.card.Card } { f.set_word(text) }
+}
+
+/// The brush, as a share of the picture's width and height.
+@export("bf_flood_brush")
+pub fn brush(mut f: bloodgpu.flood.Flood, x: f32, y: f32, on: u32) {
+    f.pouring = on != 0
+    f.brush_x = x * f.p.w
+    f.brush_y = y * bloodgpu.flood.TALL
+}
+
+@export("bf_flood_tilt")
+pub fn tilt(mut f: bloodgpu.flood.Flood, amount: f32) { f.p.tilt = amount }
+
+@export("bf_flood_plug")
+pub fn plug(mut f: bloodgpu.flood.Flood) { f.open = true }
+
+@export("bf_flood_liquid")
+pub fn liquid(mut f: bloodgpu.flood.Flood, which: u32) { f.p.liquid = which % 4 }
+
+@export("bf_flood_count")
+pub fn count(f: bloodgpu.flood.Flood) -> u32 { f.n.to_u32() }
+
+/// Allows at most this many drops, for cards that cannot keep up with more.
+@export("bf_flood_most")
+pub fn most(mut f: bloodgpu.flood.Flood, drops: u32) {
+    f.most = std.num.clamp(drops.to_u64(), 4000, bloodgpu.flood.MAX - 24000)
+}

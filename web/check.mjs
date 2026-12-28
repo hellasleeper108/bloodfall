@@ -2,9 +2,10 @@
 import { readFileSync } from 'node:fs';
 const wasm = readFileSync(new URL('./bloodfall.wasm', import.meta.url));
 const mod = await WebAssembly.compile(wasm);
-const imports = WebAssembly.Module.imports(mod);
-if (imports.length) throw new Error('unexpected imports: ' + JSON.stringify(imports));
-const e = (await WebAssembly.instantiate(mod, {})).exports;
+// The GPU version's imports. This checks the other one, so none may be called.
+const never = name => () => { throw new Error(name + ' was called'); };
+const env = Object.fromEntries(WebAssembly.Module.imports(mod).map(i => [i.name, never(i.name)]));
+const e = (await WebAssembly.instantiate(mod, { env })).exports;
 e.__wasm_call_ctors?.();
 const frames = +(process.argv[2] ?? 600), W = 960, H = 540;
 const world = e.blood_alloc(e.bf_world_size(), 16) >>> 0;

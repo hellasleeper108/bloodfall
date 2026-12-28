@@ -1,1 +1,1 @@
-Workspace { members: [".", "gpu"] }
+Workspace { members: [".", "gpu", "gpu/page"] }

@@ -86,6 +86,22 @@ void bf_gpu_fill(uint64_t p, uint32_t value, uint64_t words) { note(cuMemsetD32_
 void bf_gpu_put(uint64_t to, const uint32_t *from, size_t words) { if (words) note(cuMemcpyHtoD_v2(to, from, words * 4)); }
 void bf_gpu_get(uint32_t *to, size_t words, uint64_t from) { if (words) note(cuMemcpyDtoH_v2(to, from, words * 4)); }
 
+// Here the answer is ready at once. In a browser it is not.
+static uint64_t asked;
+static uint32_t told, waiting;
+void bf_gpu_ask(uint64_t at, uint64_t ticket) {
+    asked = ticket;
+    waiting = !failed;
+    bf_gpu_get(&told, 1, at);
+}
+uint32_t bf_gpu_answer(uint64_t *ticket, uint32_t *word) {
+    if (!waiting) return 0;
+    waiting = 0;
+    *ticket = asked;
+    *word = told;
+    return !failed;
+}
+
 // Runs a kernel at least `count` times. Every argument is eight bytes.
 void bf_gpu_run(uint64_t kernel, uint64_t count, const uint64_t *args, size_t n) {
     void *at[32];

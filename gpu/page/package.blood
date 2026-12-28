@@ -1,0 +1,11 @@
+/// Its own package because a page supplies the card when it loads the module, not when it is linked.
+Package {
+    name: "bloodpage"
+    version: "0.1.0"
+    entry: "bloodpage.web"
+    deps: [Dep { name: "bloodgpu", allow_ffi: true }, Dep { name: "bloodfall", allow_ffi: true }]
+    ffi: Ffi {
+        symbols: ["bf_*"]
+        common: Link { ld_flags: ["--allow-undefined"] }
+    }
+}

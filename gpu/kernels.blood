@@ -1,11 +1,11 @@
-/// Bloodfall on the graphics card. Every `@export` here becomes a CUDA kernel: one call per drop,
-/// per cell or per pixel, thousands at a time.
+/// Bloodfall on the graphics card. Every `@export` here becomes a kernel, for CUDA and for
+/// WebGPU: one call per drop, per cell or per pixel, thousands at a time.
 ///
 /// The physics is `bloodfall.sim` reworked so drops never write to each other. Each one reads its
 /// neighbours and moves only itself, which comes to the same push for every pair.
 namespace bloodgpu.kernels
 
-/// What the card offers a kernel. `ptx.py` supplies both.
+/// What the card offers a kernel. `ptx.py` and `wgsl.py` supply both.
 pub extern service Gpu {
     /// Which call this is, counted from zero.
     fn index() -> u64 = "bf_index";
@@ -301,7 +301,11 @@ pub fn collide(
     let mid = p.w * 0.5
     x = clip(x, SKIN, p.w - SKIN)
     if y > p.tall - SKIN && y < p.tall + 2.0 && (x - mid).abs() >= p.gap { y = p.tall - SKIN }
-    if y > p.tall { x = clip(x, mid - 60.0, mid + 60.0) }
+    if y > p.tall {
+        x = clip(x, mid - 60.0, mid + 60.0)
+        // Drained drops wait here, inside the grave, until they are forgotten.
+        y = min(y, p.tall + 30.0)
+    }
     y = max(y, -26.0)
     let vx = (x - old[i].x) * (1.0 - grip)
     let vy = (y - old[i].y) * (1.0 - grip)
@@ -371,9 +375,10 @@ pub fn inspect(mut broken: [u32], at: [P2], speed: [P2], p: Params, n: u64) need
 @inline
 @overflow(wrap)
 fn grain(n: u64) -> f32 {
-    let h = n * 0x9E3779B97F4A7C15
-    h = (h ^ (h >> 29)) * 0xBF58476D1CE4E5B9
-    ((h >> 40) & 0xFFFF).to_f32() / 65535.0
+    let h = (n & 0xFFFFFFFF).to_u32() * 0x9E3779B9
+    h = (h ^ (h >> 16)) * 0x45D9F3B
+    h = (h ^ (h >> 15)) * 0x2C1B3C6D
+    ((h >> 12) & 0xFFFF).to_f32() / 65535.0
 }
 
 /// Smooth noise along a line.
