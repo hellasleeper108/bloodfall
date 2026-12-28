@@ -2,13 +2,15 @@
 
 ![The word BLOOD in bone-coloured letters with glossy red liquid pouring over it](docs/bloodfall.jpg)
 
+**[Play it in your browser](https://hellasleeper108.github.io/bloodfall/)**
+
 Thousands of sticky drops pour over whatever word you type. Written in [Blood](https://blood-lang.org) 0.0.25.
 There are three versions. The terminal and browser ones do everything in Blood on the CPU, with no dependencies.
 The third runs up to 376,000 drops on an NVIDIA card, and its physics, lighting and pixels are Blood too.
 
 ## Run it
 
-The browser version is already built: download `bloodfall.html` and open it. It is one file and works offline.
+[Play the browser version online](https://hellasleeper108.github.io/bloodfall/), or download `bloodfall.html` and open it. It is one file and works offline.
 
 For the others, install [Blood](https://blood-lang.org) 0.0.25 and Python 3, then:
 
@@ -60,3 +62,7 @@ so a large local model can crowd it out.
 `./bloodfall print 6000` and `node web/check.mjs 6000` fingerprint every drop's exact position after
 6,000 frames. The first prints decimal, the second hex, and they are the same number.
 The GPU version is a separate solver and is not part of this: its drops are sorted in whatever order they finish.
+
+## License
+
+[MIT](LICENSE)
