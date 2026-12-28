@@ -1,0 +1,6 @@
+Package {
+    name: "bloodfall"
+    version: "0.1.0"
+    entry: "bloodfall.main"
+    ffi: Ffi { symbols: ["bf_*"] }
+}

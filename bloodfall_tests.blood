@@ -1,0 +1,110 @@
+namespace bloodfall.tests
+
+/// A tiny random source for tests that run compiled.
+@overflow(wrap)
+fn roll(mut s: u64, below: u64) -> u64 {
+    s = s * 6364136223846793005 + 1442695040888963407
+    (s >> 33) % below
+}
+
+/// Eight worlds of random meddling: typing, pouring, tilting, draining. After every frame each drop
+/// is alive or drained, inside the frame, and a real number.
+test "no drop is ever lost, whatever you do" (seed: u64) {
+    let s = seed * 7919 + 17
+    let w = bloodfall.sim.World.boxed(178.0, seed.to_u32())
+    let world: [bloodfall.sim.World] = w.view_of_mut()
+    for _ in 0..400 {
+        match roll(mut s, 24) {
+            0 => world[0].type_char(roll(mut s, 256).to_u8()),
+            1 => world[0].backspace(),
+            2 => world[0].lean(roll(mut s, 300).to_f32() / 100.0 - 1.5),
+            3 => world[0].aim(roll(mut s, 400).to_f32() - 100.0, roll(mut s, 300).to_f32() - 100.0, true),
+            4 => world[0].aim(0.0, 0.0, false),
+            5 => if roll(mut s, 6) == 0 { world[0].pull_plug() },
+            _ => {}
+        }
+        world[0].step()
+        assert world[0].lawful()
+    }
+    assert world[0].poured > 500
+}
+
+fn after(seed: u32, frames: u64) -> u64 {
+    let w = bloodfall.sim.World.boxed(178.0, seed)
+    let world: [bloodfall.sim.World] = w.view_of_mut()
+    for _ in 0..frames { world[0].step() }
+    world[0].fingerprint()
+}
+
+test "the same seed gives the same world, and another seed another" {
+    assert after(5, 200) == after(5, 200)
+    assert after(5, 200) != after(7, 200)
+}
+
+test "bad numbers from outside are turned away" {
+    let w = bloodfall.sim.World.boxed(std.f32.NAN, 1)
+    let world: [bloodfall.sim.World] = w.view_of_mut()
+    world[0].lean(std.f32.INFINITY)
+    world[0].aim(std.f32.NAN, 5.0, true)
+    for _ in 0..30 { world[0].step() }
+    assert world[0].lawful()
+    assert world[0].tilt == 0.0 && world[0].brush_on == 0
+}
+
+test "letters are solid and the space around them is not" {
+    let w = bloodfall.sim.World.boxed(178.0, 1)
+    let world: [bloodfall.sim.World] = w.view_of_mut()
+    world[0].set_word("i")
+    assert world[0].wall(89.0, 44.0).d < 0.0
+    assert world[0].wall(20.0, 44.0).d > 10.0
+    world[0].set_word("")
+    assert world[0].wall(89.0, 44.0).d > 10.0
+}
+
+test "a word keeps twelve characters the font can draw" {
+    let w = bloodfall.sim.World.boxed(178.0, 1)
+    let world: [bloodfall.sim.World] = w.view_of_mut()
+    world[0].set_word("cult~of#the dead cow")
+    assert world[0].word_len == 12
+    assert world[0].word[0..12] == b"CULTOFTHE DE"
+}
+
+test "keys, arrows and the mouse decode" {
+    assert bloodfall.term.decode(b"a\x7f\r\t") == [.Char('a'), .Erase, .Enter, .Tab]
+    assert bloodfall.term.decode(b"\x1b[C\x1b[D\x1b[B") == [.Right, .Left, .Level]
+    assert bloodfall.term.decode(b"\x1b[<32;10;5M") == [.Mouse { x: 9, y: 4, down: true }]
+    assert bloodfall.term.decode(b"\x1b[<0;10;5m") == [.Mouse { x: 9, y: 4, down: false }]
+    assert bloodfall.term.decode(b"\x1b") == [.Quit]
+}
+
+/// Blood picks the bytes, weighted toward escape sequences, and shrinks any that break this.
+test "no input can crash the decoder" (seed: u64, mut random: std.Tape) {
+    let odd = b"\x1b[<;0123456789MmCDO"
+    let bytes: Vec<u8> = []
+    for _ in 0..random.pick(40) {
+        bytes.push(if random.pick(4) == 0 { random.pick(256).to_u8() } else { odd[random.pick(odd.len())] })
+    }
+    assert bloodfall.term.decode(bytes).len() <= bytes.len()
+}
+
+test "an unchanged picture costs nothing to repaint" {
+    let px: Vec<u32> = [1, 2, 3, 4]
+    let last = Vec.filled<u64>(2, std.u64.MAX)
+    let out = std.bytes.Bytes.new()
+    bloodfall.term.paint(px, mut last, 2, 1, mut out)
+    assert out.len() > 0
+    out.clear()
+    bloodfall.term.paint(px, mut last, 2, 1, mut out)
+    assert out.len() == 0
+}
+
+test "pictures that do not fit are refused" {
+    let w = bloodfall.sim.World.boxed(178.0, 1)
+    let field = Vec.filled<f32>(bloodfall.draw.FIELD, 0.0)
+    let kept = Vec.filled<u32>(bloodfall.draw.ROOM, 0)
+    let out = Vec.filled<u32>(100, 7)
+    bloodfall.draw.render(w.view(), mut field, mut kept, mut out, 64, 36)
+    assert out[0] == 7
+    bloodfall.draw.render(w.view(), mut field, mut kept, mut out, 10, 10)
+    assert out[0] != 7
+}

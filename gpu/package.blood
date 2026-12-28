@@ -1,0 +1,10 @@
+Package {
+    name: "bloodgpu"
+    version: "0.1.0"
+    entry: "bloodgpu.main"
+    deps: [Dep { name: "bloodfall", allow_ffi: true }]
+    ffi: Ffi {
+        symbols: ["bf_*"]
+        linux: Link { c_sources: ["shim.c"], libs: ["SDL3", "cuda"] }
+    }
+}

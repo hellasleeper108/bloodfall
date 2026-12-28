@@ -1,0 +1,626 @@
+/// Bloodfall on the graphics card. Every `@export` here becomes a CUDA kernel: one call per drop,
+/// per cell or per pixel, thousands at a time.
+///
+/// The physics is `bloodfall.sim` reworked so drops never write to each other. Each one reads its
+/// neighbours and moves only itself, which comes to the same push for every pair.
+namespace bloodgpu.kernels
+
+/// What the card offers a kernel. `ptx.py` supplies both.
+pub extern service Gpu {
+    /// Which call this is, counted from zero.
+    fn index() -> u64 = "bf_index";
+    /// Adds to a cell that others may be adding to. Returns what was there.
+    fn add(mut cells: [u32], at: u64, by: u32) -> u32 = "bf_add";
+}
+
+@derive(Copy)
+@repr(C)
+pub struct P2 { x: f32, y: f32 }
+
+/// Everything a kernel needs to know that is the same for all of them.
+@derive(Copy)
+@repr(C)
+pub struct Params {
+    w: f32
+    tall: f32
+    tilt: f32
+    gap: f32
+    left: f32
+    top: f32
+    size: f32
+    /// Pixels to a unit.
+    scale: f32
+    columns: u32
+    cx: u32
+    cy: u32
+    gw: u32
+    gh: u32
+    wide: u32
+    high: u32
+    liquid: u32
+}
+
+pub const REACH: f32 = 3.0
+/// The word as a bitmap with a blank border: 9 rows of `INK_WIDE`.
+pub const INK_WIDE: u64 = 80
+pub const SKIN: f32 = 1.05
+
+const GRAVITY: f32 = 0.0125
+const REST: f32 = 3.4
+const STIFF: f32 = 0.030
+const STIFF_NEAR: f32 = 0.085
+const SYRUP: f32 = 0.055
+const FASTEST: f32 = 1.35
+
+@inline
+fn min(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+@inline
+fn max(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+@inline
+fn clip(x: f32, lo: f32, hi: f32) -> f32 { max(lo, min(x, hi)) }
+@inline
+fn ramp(lo: f32, hi: f32, x: f32) -> f32 {
+    let t = clip((x - lo) / (hi - lo), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+// ── Letters ────────────────────────────────────────────────────────────────────────────────────
+
+/// Measures each cell's distance to the word: negative inside a letter, positive outside.
+@export("bf_carve")
+@overflow(wrap)
+pub fn carve(mut sdf: [f32], ink: [u32], p: Params) needs { Gpu } {
+    let i = Gpu.index()
+    let gw = p.gw.to_u64()
+    if i >= gw * p.gh.to_u64() { return }
+    let x = ((i % gw).to_f32() + 0.5 - p.left) / p.size
+    let y = ((i / gw).to_f32() + 0.5 - p.top) / p.size
+    let to_ink: f32 = 1.0e12
+    let to_blank: f32 = 1.0e12
+    for row in 0..9u64 {
+        let y0 = row.to_f32() - 1.0
+        let dy = max(max(y0 - y, y - y0 - 1.0), 0.0)
+        for col in 0..p.columns.to_u64() + 2 {
+            let x0 = col.to_f32() - 1.0
+            let dx = max(max(x0 - x, x - x0 - 1.0), 0.0)
+            let d = dx * dx + dy * dy
+            if ink[row * INK_WIDE + col] != 0 { to_ink = min(to_ink, d) } else { to_blank = min(to_blank, d) }
+        }
+    }
+    let inside = if to_ink > 0.0 { 0.0 } else { to_blank.sqrt() }
+    sdf[i] = min((to_ink.sqrt() - inside) * p.size - p.size * 0.10, 2000.0)
+}
+
+/// A small blur, for rounding the corners of the letters.
+@export("bf_soften")
+@overflow(wrap)
+pub fn soften(mut out: [f32], from: [f32], p: Params, step: u64) needs { Gpu } {
+    let i = Gpu.index()
+    let gw = p.gw.to_u64()
+    let gh = p.gh.to_u64()
+    if i >= gw * gh { return }
+    let x = i % gw
+    let y = i / gw
+    let l = if x >= step { step } else { 0 }
+    let r = if x + step < gw { step } else { 0 }
+    let u = if y >= step { step * gw } else { 0 }
+    let d = if y + step < gh { step * gw } else { 0 }
+    out[i] = from[i] * 0.25 + (from[i - l] + from[i + r] + from[i - u] + from[i + d]) * 0.125
+        + (from[i - u - l] + from[i - u + r] + from[i + d - l] + from[i + d + r]) * 0.0625
+}
+
+/// Reads a grid with one cell to a unit, blended between cells.
+@inline
+@overflow(wrap)
+fn pick(grid: [f32], p: Params, x: f32, y: f32) -> f32 {
+    let gx = clip(x - 0.5, 0.0, p.gw.to_f32() - 2.001)
+    let gy = clip(y - 0.5, 0.0, p.gh.to_f32() - 2.001)
+    let ix = gx.to_u64()
+    let iy = gy.to_u64()
+    let fx = gx - ix.to_f32()
+    let fy = gy - iy.to_f32()
+    let i = iy * p.gw.to_u64() + ix
+    let j = i + p.gw.to_u64()
+    let a = grid[i] + (grid[i + 1] - grid[i]) * fx
+    let b = grid[j] + (grid[j + 1] - grid[j]) * fx
+    a + (b - a) * fy
+}
+
+@derive(Copy)
+struct Wall { d: f32, nx: f32, ny: f32 }
+
+@inline
+fn wall(sdf: [f32], p: Params, x: f32, y: f32) -> Wall {
+    let dx = pick(sdf, p, x + 0.7, y) - pick(sdf, p, x - 0.7, y)
+    let dy = pick(sdf, p, x, y + 0.7) - pick(sdf, p, x, y - 0.7)
+    let len = (dx * dx + dy * dy).sqrt() + 0.000001
+    Wall { d: pick(sdf, p, x, y), nx: dx / len, ny: dy / len }
+}
+
+// ── Sorting drops into cells ───────────────────────────────────────────────────────────────────
+
+/// The cell a drop is in. Drops that have gone down the drain share one last cell, the grave.
+@inline
+@overflow(wrap)
+fn cell(p: Params, at: P2) -> u64 {
+    if !(at.y < p.tall + 12.0) { return grave(p) }
+    let x = clip(at.x / REACH + 1.0, 1.0, p.cx.to_f32() - 2.0).to_u64()
+    let y = clip((at.y + 30.0) / REACH + 1.0, 1.0, p.cy.to_f32() - 2.0).to_u64()
+    y * p.cx.to_u64() + x
+}
+
+@inline
+@overflow(wrap)
+fn grave(p: Params) -> u64 { p.cx.to_u64() * p.cy.to_u64() }
+
+/// Moves every drop by its velocity and counts how many land in each cell.
+@export("bf_advance")
+@overflow(wrap)
+pub fn advance(
+    mut at: [P2], mut old: [P2], speed: [P2], mut key: [u32], mut start: [u32], p: Params, n: u64,
+) needs { Gpu } {
+    let i = Gpu.index()
+    if i >= n { return }
+    let a = at[i]
+    let v = speed[i]
+    let b = P2 { x: a.x + v.x + GRAVITY * p.tilt, y: a.y + v.y + GRAVITY }
+    old[i] = a
+    at[i] = b
+    let c = cell(p, b)
+    key[i] = c.to_u32()
+    let _ = Gpu.add(mut start, c, 1)
+}
+
+/// One round of a running total, eight cells at a time: strides 1, 8, 64 and so on.
+@export("bf_total")
+@overflow(wrap)
+pub fn total(mut out: [u32], from: [u32], n: u64, stride: u64) needs { Gpu } {
+    let i = Gpu.index()
+    if i >= n { return }
+    let sum: u32 = 0
+    for k in 0..8u64 {
+        let back = k * stride
+        if back <= i { sum += from[i - back] }
+    }
+    out[i] = sum
+}
+
+/// Puts each drop in its place. Counting down from the end of a cell leaves `start` at its start.
+@export("bf_settle")
+@overflow(wrap)
+pub fn settle(
+    mut at2: [P2], mut old2: [P2], mut start: [u32], at: [P2], old: [P2], key: [u32], n: u64,
+) needs { Gpu } {
+    let i = Gpu.index()
+    if i >= n { return }
+    let slot = (Gpu.add(mut start, key[i].to_u64(), 0xFFFFFFFF) - 1).to_u64()
+    at2[slot] = at[i]
+    old2[slot] = old[i]
+}
+
+// ── Physics ────────────────────────────────────────────────────────────────────────────────────
+
+/// How crowded each drop is, as the two pressures it pushes with.
+@export("bf_crowd")
+@overflow(wrap)
+pub fn crowd(mut press: [P2], at: [P2], start: [u32], p: Params) needs { Gpu } {
+    let i = Gpu.index()
+    if i >= start[grave(p)].to_u64() { return }
+    let me = at[i]
+    let c = cell(p, me)
+    let cx = p.cx.to_u64()
+    let density: f32 = 0.0
+    let crowding: f32 = 0.0
+    for r in 0..3u64 {
+        let first = c + r * cx - cx - 1
+        for j in start[first].to_u64()..start[first + 3].to_u64() {
+            let dx = at[j].x - me.x
+            let dy = at[j].y - me.y
+            let d2 = dx * dx + dy * dy
+            if d2 < REACH * REACH && j != i {
+                let q = 1.0 - d2.sqrt() / REACH
+                density += q * q
+                crowding += q * q * q
+            }
+        }
+    }
+    press[i] = P2 { x: max(STIFF * (density - REST), -0.022), y: STIFF_NEAR * crowding }
+}
+
+/// Pushes crowded drops apart and pulls lonely ones together.
+@export("bf_relax")
+@overflow(wrap)
+pub fn relax(mut out: [P2], at: [P2], press: [P2], start: [u32], p: Params, n: u64) needs { Gpu } {
+    let i = Gpu.index()
+    if i >= n { return }
+    let me = at[i]
+    if i >= start[grave(p)].to_u64() {
+        out[i] = me
+        return
+    }
+    let mine = press[i]
+    let c = cell(p, me)
+    let cx = p.cx.to_u64()
+    let mx: f32 = 0.0
+    let my: f32 = 0.0
+    for r in 0..3u64 {
+        let first = c + r * cx - cx - 1
+        for j in start[first].to_u64()..start[first + 3].to_u64() {
+            let dx = at[j].x - me.x
+            let dy = at[j].y - me.y
+            let d2 = dx * dx + dy * dy
+            if d2 < REACH * REACH && j != i {
+                let d = d2.sqrt()
+                let q = 1.0 - d / REACH
+                let push = ((mine.x + press[j].x) * q + (mine.y + press[j].y) * q * q) * 0.5
+                // Two drops in one place part along a direction set by their order.
+                if d > 0.0001 {
+                    mx -= dx / d * push
+                    my -= dy / d * push
+                } else {
+                    mx += if j > i { 0.0 - push } else { push }
+                }
+            }
+        }
+    }
+    let far = (mx * mx + my * my).sqrt()
+    let keep = if far > 0.9 { 0.9 / far } else { 1.0 }
+    out[i] = P2 { x: me.x + mx * keep, y: me.y + my * keep }
+}
+
+/// Keeps drops out of letters and inside the frame, then reads velocity off the distance moved.
+@export("bf_collide")
+@overflow(wrap)
+pub fn collide(
+    mut at: [P2], mut speed: [P2], mut stain: [f32], old: [P2], sdf: [f32], p: Params, n: u64,
+) needs { Gpu } {
+    let i = Gpu.index()
+    if i >= n { return }
+    let x = at[i].x
+    let y = at[i].y
+    let grip: f32 = 0.0
+    let hit = wall(sdf, p, x, y)
+    if hit.d < SKIN {
+        let out = min(SKIN - hit.d, 1.7)
+        x += hit.nx * out
+        y += hit.ny * out
+        grip = 0.05
+        // Wet the letter just under its edge.
+        let sx = x - hit.nx * 2.4
+        let sy = y - hit.ny * 2.4
+        if sx > 1.0 && sy > 1.0 && sx < p.w - 2.0 && sy < p.tall - 2.0 {
+            let s = sy.to_u64() * p.gw.to_u64() + sx.to_u64()
+            stain[s] = min(stain[s] + 0.03, 1.6)
+        }
+    } else if hit.d < SKIN + 1.4 {
+        // A little cling lets blood run along the underside of a letter before it lets go.
+        x -= hit.nx * 0.010
+        y -= hit.ny * 0.010
+        grip = 0.012
+    }
+    let mid = p.w * 0.5
+    x = clip(x, SKIN, p.w - SKIN)
+    if y > p.tall - SKIN && y < p.tall + 2.0 && (x - mid).abs() >= p.gap { y = p.tall - SKIN }
+    if y > p.tall { x = clip(x, mid - 60.0, mid + 60.0) }
+    y = max(y, -26.0)
+    let vx = (x - old[i].x) * (1.0 - grip)
+    let vy = (y - old[i].y) * (1.0 - grip)
+    let fast = (vx * vx + vy * vy).sqrt()
+    if fast > FASTEST {
+        vx *= FASTEST / fast
+        vy *= FASTEST / fast
+    }
+    at[i] = P2 { x, y }
+    speed[i] = P2 { x: vx, y: vy }
+}
+
+/// Viscosity: each drop drifts toward the velocity of its neighbours.
+@export("bf_thicken")
+@overflow(wrap)
+pub fn thicken(mut out: [P2], speed: [P2], at: [P2], start: [u32], p: Params, n: u64) needs { Gpu } {
+    let i = Gpu.index()
+    if i >= n { return }
+    let v = speed[i]
+    if i >= start[grave(p)].to_u64() {
+        out[i] = v
+        return
+    }
+    let me = at[i]
+    let c = cell(p, me)
+    if c >= grave(p) {
+        out[i] = v
+        return
+    }
+    let cx = p.cx.to_u64()
+    let ex: f32 = 0.0
+    let ey: f32 = 0.0
+    let all: f32 = 0.0
+    for r in 0..3u64 {
+        let first = c + r * cx - cx - 1
+        for j in start[first].to_u64()..start[first + 3].to_u64() {
+            let dx = at[j].x - me.x
+            let dy = at[j].y - me.y
+            let d2 = dx * dx + dy * dy
+            if d2 < REACH * REACH {
+                let share = SYRUP * (1.0 - d2.sqrt() / REACH)
+                ex += (speed[j].x - v.x) * share
+                ey += (speed[j].y - v.y) * share
+                all += share
+            }
+        }
+    }
+    let ease = if all > 0.8 { 0.8 / all } else { 1.0 }
+    out[i] = P2 { x: v.x + ex * ease, y: v.y + ey * ease }
+}
+
+/// Counts drops that break the rules: not a number, or outside the frame.
+@export("bf_inspect")
+@overflow(wrap)
+pub fn inspect(mut broken: [u32], at: [P2], speed: [P2], p: Params, n: u64) needs { Gpu } {
+    let i = Gpu.index()
+    if i >= n { return }
+    let a = at[i]
+    let v = speed[i]
+    let fine = a.x >= 0.0 && a.x <= p.w && a.y >= -40.0 && a.y <= p.tall + 40.0
+        && v.x.abs() <= 3.0 && v.y.abs() <= 3.0
+    if !fine { let _ = Gpu.add(mut broken, 0, 1) }
+}
+
+// ── Stains ─────────────────────────────────────────────────────────────────────────────────────
+
+@inline
+@overflow(wrap)
+fn grain(n: u64) -> f32 {
+    let h = n * 0x9E3779B97F4A7C15
+    h = (h ^ (h >> 29)) * 0xBF58476D1CE4E5B9
+    ((h >> 40) & 0xFFFF).to_f32() / 65535.0
+}
+
+/// Smooth noise along a line.
+@inline
+@overflow(wrap)
+fn drift(x: f32, seed: u64) -> f32 {
+    let i = x.to_u64()
+    let f = x - i.to_f32()
+    let a = grain(i + seed)
+    let b = grain(i + 1 + seed)
+    a + (b - a) * (f * f * (3.0 - 2.0 * f))
+}
+
+/// How readily a stain runs down this column.
+@inline
+fn lane(x: f32) -> f32 {
+    let a = drift(x / 9.0, 0) * 0.65 + drift(x / 3.5, 5000) * 0.35
+    0.02 + 0.93 * ramp(0.42, 0.80, a)
+}
+
+@inline
+fn leaving(s: f32, run: f32) -> f32 { if s > 0.16 { (s - 0.16) * run } else { 0.0 } }
+
+/// Lets stains run down the faces of the letters, faster in some columns than others.
+@export("bf_creep")
+@overflow(wrap)
+pub fn creep(mut out: [f32], stain: [f32], sdf: [f32], p: Params) needs { Gpu } {
+    let i = Gpu.index()
+    let gw = p.gw.to_u64()
+    if i >= gw * p.gh.to_u64() { return }
+    let x = i % gw
+    let y = i / gw
+    if x == 0 || y == 0 || x + 1 >= gw || y + 1 >= p.gh.to_u64() || sdf[i] > 1.0 {
+        out[i] = 0.0
+        return
+    }
+    let run = lane(x.to_f32())
+    let s = stain[i]
+    let next = s - leaving(s, run) + leaving(stain[i - gw], run)
+    next += ((stain[i - 1] + stain[i + 1]) * 0.5 - s) * 0.004
+    out[i] = clip(next - 0.00022, 0.0, 1.6)
+}
+
+// ── Light ──────────────────────────────────────────────────────────────────────────────────────
+
+/// Piles up the drops near each pixel, then marks where the pile is deep enough to be liquid.
+@export("bf_cover")
+@overflow(wrap)
+pub fn cover(mut mask: [f32], at: [P2], start: [u32], p: Params) needs { Gpu } {
+    let i = Gpu.index()
+    let wide = p.wide.to_u64()
+    if i >= wide * p.high.to_u64() { return }
+    let x = ((i % wide).to_f32() + 0.5) / p.scale
+    let y = ((i / wide).to_f32() + 0.5) / p.scale
+    let c = cell(p, P2 { x, y })
+    let cx = p.cx.to_u64()
+    let pile: f32 = 0.0
+    for r in 0..3u64 {
+        let first = c + r * cx - cx - 1
+        for j in start[first].to_u64()..start[first + 3].to_u64() {
+            let dx = at[j].x - x
+            let dy = at[j].y - y
+            let k = 1.0 - (dx * dx + dy * dy) * 0.155
+            if k > 0.0 { pile += k * k }
+        }
+    }
+    mask[i] = ramp(0.28, 0.80, pile)
+}
+
+/// Half of a wide blur: `step` is 1 for along a row, or the width of the picture for down a column.
+@export("bf_smear")
+@overflow(wrap)
+pub fn smear(mut out: [f32], from: [f32], p: Params, step: u64, reach: u64) needs { Gpu } {
+    let i = Gpu.index()
+    let wide = p.wide.to_u64()
+    if i >= wide * p.high.to_u64() { return }
+    let here = if step == 1 { i % wide } else { i / wide }
+    let last = if step == 1 { wide - 1 } else { p.high.to_u64() - 1 }
+    let sum = from[i]
+    let all: f32 = 1.0
+    let inv = 1.0 / ((reach + 1) * (reach + 1)).to_f32()
+    for k in 1..reach + 1 {
+        let t = 1.0 - (k * k).to_f32() * inv
+        let weight = t * t
+        let a = std.num.min(k, here)
+        let b = std.num.min(k, last - here)
+        sum += (from[i - a * step] + from[i + b * step]) * weight
+        all += 2.0 * weight
+    }
+    out[i] = sum / all
+}
+
+@derive(Copy)
+struct Rgb { r: f32, g: f32, b: f32 }
+
+@inline
+fn rgb(r: f32, g: f32, b: f32) -> Rgb { Rgb { r, g, b } }
+@inline
+fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
+    Rgb { r: a.r + (b.r - a.r) * t, g: a.g + (b.g - a.g) * t, b: a.b + (b.b - a.b) * t }
+}
+@inline
+fn times(a: Rgb, k: f32) -> Rgb { Rgb { r: a.r * k, g: a.g * k, b: a.b * k } }
+@inline
+fn tint(a: Rgb, b: Rgb) -> Rgb { Rgb { r: a.r * b.r, g: a.g * b.g, b: a.b * b.b } }
+@inline
+fn plus(a: Rgb, b: Rgb, k: f32) -> Rgb { Rgb { r: a.r + b.r * k, g: a.g + b.g * k, b: a.b + b.b * k } }
+
+/// Light that gets through `x` units of liquid: 1 at none, falling toward 0.
+@inline
+fn fades(x: f32) -> f32 {
+    let t = 1.0 + x * 0.25
+    1.0 / (t * t * t * t)
+}
+
+@derive(Copy)
+struct Ink { deep: Rgb, body: Rgb, glow: Rgb, room: Rgb, metal: f32 }
+
+@inline
+fn ink(which: u32) -> Ink {
+    match which {
+        1 => Ink { // absinthe
+            deep: rgb(0.02, 0.13, 0.02), body: rgb(0.16, 0.50, 0.04), glow: rgb(0.66, 0.95, 0.22),
+            room: rgb(0.024, 0.052, 0.034), metal: 0.0,
+        },
+        2 => Ink { // mercury
+            deep: rgb(0.07, 0.08, 0.10), body: rgb(0.16, 0.17, 0.20), glow: rgb(0.60, 0.64, 0.70),
+            room: rgb(0.036, 0.040, 0.050), metal: 1.0,
+        },
+        3 => Ink { // amber phosphor
+            deep: rgb(0.30, 0.09, 0.00), body: rgb(0.82, 0.34, 0.01), glow: rgb(1.00, 0.70, 0.16),
+            room: rgb(0.056, 0.036, 0.016), metal: 0.0,
+        },
+        _ => Ink { // blood
+            deep: rgb(0.15, 0.002, 0.008), body: rgb(0.50, 0.006, 0.018), glow: rgb(0.95, 0.06, 0.05),
+            room: rgb(0.070, 0.026, 0.030), metal: 0.0,
+        },
+    }
+}
+
+/// The scene behind the liquid: the room, and the letters with whatever has run down them.
+@inline
+fn scene(sdf: [f32], stain: [f32], p: Params, look: Ink, x: f32, y: f32) -> Rgb {
+    let u = x / p.w - 0.5
+    let v = y / p.tall
+    let fade = 1.0 - min(u * u * 2.6 + (v - 0.42) * (v - 0.42) * 2.2, 0.92)
+    let color = times(look.room, 0.35 + 1.25 * fade * fade)
+    let near = pick(sdf, p, x, y)
+    if near < 60.0 {
+        let cast = pick(sdf, p, x - 13.0, y - 15.0)
+        color = times(color, 1.0 - 0.72 * (1.0 - ramp(-9.0, 13.0, cast)))
+    }
+    let solid = clip(0.5 - near * p.scale, 0.0, 1.0)
+    if solid > 0.0 {
+        let bevel = p.size * 0.24
+        let hit = wall(sdf, p, x, y)
+        let rim = clip(1.0 + near / bevel, 0.0, 1.0)
+        let lean = rim * rim * 0.95
+        let light = clip(0.82 - (hit.nx * 0.42 + hit.ny * 0.74) * lean, 0.10, 1.45)
+        let s = pick(stain, p, x, y)
+        let sr = pick(stain, p, x + 1.2, y)
+        let sd = pick(stain, p, x, y + 1.2)
+        let soak = ramp(0.05, 0.15, s)
+        let bone = times(rgb(0.86, 0.81, 0.72), 0.80 + 0.20 * (1.0 - v))
+        let film = mix(look.glow, look.body, clip(s * 2.4 - 0.1, 0.0, 1.0))
+        let face = times(mix(bone, tint(film, rgb(0.92, 0.92, 0.92)), soak * 0.95), light)
+        let wetness = clip((s - sr) * 2.2 + (s - sd) * 1.2, 0.0, 1.0) * soak
+        color = mix(color, mix(face, rgb(1.0, 0.95, 0.92), wetness * 0.55), solid)
+    }
+    color
+}
+
+/// The surface of a blob, as deep as it is wide: steep at the rim, level in the middle.
+@inline
+fn swell(b: f32) -> f32 {
+    let t = clip(b * 2.0 - 1.0, 0.0, 1.0)
+    (t * (2.0 - t)).sqrt()
+}
+
+@inline
+fn height(fine: [f32], broad: [f32], vast: [f32], i: u64) -> f32 {
+    2.2 * swell(fine[i]) + 4.5 * swell(broad[i]) + 13.0 * swell(vast[i])
+}
+
+@inline
+fn byte(x: f32, noise: f32) -> u32 { clip(x * 255.0 + noise, 0.0, 255.0).to_u32() }
+
+/// Lights one pixel. The three blurs of `mask` give the liquid its shape.
+@export("bf_shade")
+@overflow(wrap)
+pub fn shade(
+    mut out: [u32], mask: [f32], fine: [f32], broad: [f32], vast: [f32], sdf: [f32], stain: [f32], p: Params,
+) needs { Gpu } {
+    let i = Gpu.index()
+    let wide = p.wide.to_u64()
+    let high = p.high.to_u64()
+    if i >= wide * high { return }
+    let px = i % wide
+    let py = i / wide
+    let x = (px.to_f32() + 0.5) / p.scale
+    let y = (py.to_f32() + 0.5) / p.scale
+    let look = ink(p.liquid)
+    let wet = mask[i]
+    let color = rgb(0.0, 0.0, 0.0)
+    if wet < 1.0 {
+        color = scene(sdf, stain, p, look, x, y)
+        // Liquid throws a soft shadow down and to the right.
+        let off = (4.0 * p.scale).to_u64()
+        if px >= off && py >= off { color = times(color, 1.0 - 0.55 * ramp(0.15, 1.0, broad[i - off * wide - off])) }
+    }
+    if wet > 0.0 {
+        let l = if px > 0 { i - 1 } else { i }
+        let r = if px + 1 < wide { i + 1 } else { i }
+        let u = if py > 0 { i - wide } else { i }
+        let d = if py + 1 < high { i + wide } else { i }
+        let h = height(fine, broad, vast, i)
+        let gx = (height(fine, broad, vast, r) - height(fine, broad, vast, l)) * 0.5 * p.scale
+        let gy = (height(fine, broad, vast, d) - height(fine, broad, vast, u)) * 0.5 * p.scale
+        let nz = 1.0 / (gx * gx + gy * gy + 1.0).sqrt()
+        let nx = 0.0 - gx * nz
+        let ny = 0.0 - gy * nz
+
+        // What shows through, bent by the surface and dyed by the depth.
+        let behind = scene(sdf, stain, p, look, x - nx * h * 0.5, y - ny * h * 0.5)
+        let thin = fades(h * 0.55)
+        let inside = mix(look.deep, look.body, fades(max(h - 5.0, 0.0) * 0.16))
+        let lit = clip(0.60 * nz - 0.42 * nx - 0.62 * ny, 0.0, 1.0)
+        inside = times(inside, 0.55 + 0.75 * lit)
+        // Light from above comes out of the lower rim, as in a real drop.
+        inside = plus(inside, look.glow, clip(ny * 0.8 + nx * 0.3, 0.0, 1.0) * (1.0 - nz) * 0.42)
+        let liquid = mix(inside, tint(behind, look.glow), thin * 0.75 * (1.0 - look.metal))
+
+        // A window up on the left, a dim strip on the right, and a little sky.
+        let rx = 2.0 * nz * nx
+        let ry = 2.0 * nz * ny
+        let rz = 2.0 * nz * nz - 1.0
+        let window = ramp(-0.86, -0.74, rx) * (1.0 - ramp(-0.30, -0.16, rx)) * ramp(-0.93, -0.84, ry) * (1.0 - ramp(-0.46, -0.30, ry))
+        let strip = ramp(0.55, 0.68, rx) * (1.0 - ramp(0.80, 0.92, rx)) * ramp(-0.62, -0.30, ry) * (1.0 - ramp(0.25, 0.55, ry))
+        let sky = ramp(0.25, -0.95, ry)
+        let graze = 1.0 - nz
+        let mirror = 0.05 + 0.60 * graze * graze * graze
+        mirror = mirror + (0.78 - mirror) * look.metal
+        let shine = window * (0.85 + 0.6 * look.metal) + strip * 0.22 + sky * mirror * 0.55 + clip(rz, 0.0, 1.0) * look.metal * 0.10
+        liquid = plus(liquid, rgb(1.0, 0.94, 0.90), shine)
+        color = mix(color, liquid, wet)
+    }
+    // Fine noise hides the steps between dark shades.
+    let noise = grain(i)
+    out[i] = byte(color.r, noise) | (byte(color.g, noise) << 8) | (byte(color.b, noise) << 16) | 0xFF000000
+}

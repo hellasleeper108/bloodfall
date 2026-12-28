@@ -1,0 +1,199 @@
+/// Bloodfall on the graphics card, in a window.
+namespace bloodgpu
+
+fn number(args: Vec<str>, at: u64, otherwise: u64) -> u64 {
+    std.num.parse_u64(args.get_cloned(at) ?? "") ?? otherwise
+}
+
+/// The first `len` bytes of `text`, which C filled in, as a string.
+fn words(text: Vec<u8>, len: u64) -> str {
+    let kept: Vec<u8> = []
+    for i in 0..std.num.min(len, text.len()) { kept.push(text[i]) }
+    std.text.from_utf8(kept) ?? "unknown"
+}
+
+/// Stops with a message if the driver or a check inside a kernel has failed.
+fn trouble() -> bool needs { bloodgpu.card.Card, std.sys.Stdio } {
+    let text = Vec.filled<u8>(128, 0)
+    let trap = bloodgpu.card.Card.trap()
+    let len = bloodgpu.card.Card.error(mut text)
+    if len == 0 && trap == 0 { return false }
+    let why = words(text, len)
+    if why == "CUDA_ERROR_OUT_OF_MEMORY" {
+        std.sys.Stdio.eprintln("bloodfall: the graphics card's memory is full; nvidia-smi shows what is using it")
+    } else {
+        std.sys.Stdio.eprintln("bloodfall: the graphics card stopped: $why (check $trap)")
+    }
+    true
+}
+
+fn start() -> bool needs { bloodgpu.card.Card, std.sys.Stdio } {
+    if bloodgpu.card.Card.open() == 0 { return true }
+    let _ = trouble()
+    std.sys.Stdio.eprintln("bloodfall: ./bloodfall runs without a graphics card")
+    false
+}
+
+/// `shot STEPS WIDTH HEIGHT WORD LIQUID`: one picture, as a PPM on stdout.
+fn shot(args: Vec<str>) needs { bloodgpu.card.Card, std.sys.Stdio } fails { std.sys.IoError } {
+    if !start() { return }
+    let wide = std.num.clamp(number(args, 2, 1920), 64, 7680)
+    let high = std.num.clamp(number(args, 3, 1080), 64, 4320)
+    let f = bloodgpu.flood.Flood.new()
+    f.set_word(std.bytes.of_str(args.get_cloned(4) ?? "BLOOD"))
+    f.p.liquid = (number(args, 5, 0) % 4).to_u32()
+    f.fit(wide, high)
+    let left = number(args, 1, 2400)
+    while left > 0 {
+        let k = std.num.min(left, 8)
+        f.run(k)
+        left -= k
+    }
+    f.draw()
+    let picture = Vec.filled<u32>(wide * high, 0)
+    bloodgpu.card.Card.get(mut picture, f.pixels)
+    let broken = f.broken()
+    if trouble() { return }
+    std.sys.Stdio.eprintln("${f.n} drops, ${f.poured} poured, ${f.drained} drained, $broken broken")
+    let ppm = std.bytes.Bytes.with_capacity(wide * high * 3 + 32)
+    ppm.push_str("P6 $wide $high 255\n")
+    for p in picture {
+        ppm.push_byte((p & 255).to_u8())
+        ppm.push_byte(((p >> 8) & 255).to_u8())
+        ppm.push_byte(((p >> 16) & 255).to_u8())
+    }
+    std.sys.Stdio.write_out(ppm)?
+}
+
+/// `bench WIDTH HEIGHT`: how long a step and a picture take as the world fills.
+fn bench(args: Vec<str>) needs { bloodgpu.card.Card, std.sys.Stdio } {
+    if !start() { return }
+    let wide = std.num.clamp(number(args, 1, 3440), 64, 7680)
+    let high = std.num.clamp(number(args, 2, 1440), 64, 4320)
+    let f = bloodgpu.flood.Flood.new()
+    f.set_word(b"BLOOD")
+    f.fit(wide, high)
+    for _ in 0..12 {
+        bloodgpu.card.Card.wait()
+        let t0 = std.perf.now_ns()
+        for _ in 0..60 { f.run(8) }
+        bloodgpu.card.Card.wait()
+        let t1 = std.perf.now_ns()
+        for _ in 0..20 { f.draw() }
+        bloodgpu.card.Card.wait()
+        let t2 = std.perf.now_ns()
+        let broken = f.broken()
+        if trouble() { return }
+        let whole = f.poured == f.n + f.drained
+        std.sys.Stdio.eprintln("${f.n} drops: step ${(t1 - t0) / 480000}us, picture ${(t2 - t1) / 20000}us, $broken broken, all counted $whole")
+    }
+}
+
+const QUIT: u32 = 27
+const ERASE: u32 = 8
+const TAB: u32 = 9
+const ENTER: u32 = 13
+const F11: u32 = 0x40000044
+const RIGHT: u32 = 0x4000004F
+const LEFT: u32 = 0x40000050
+
+fn play(seconds: u64) needs { bloodgpu.card.Card, bloodgpu.card.Window, std.sys.Stdio } {
+    if !start() { return }
+    if bloodgpu.card.Window.open(1600, 900) != 0 {
+        let text = Vec.filled<u8>(256, 0)
+        let len = bloodgpu.card.Window.error(mut text)
+        std.sys.Stdio.eprintln("bloodfall: no window: ${words(text, len)}")
+        return
+    }
+    defer { bloodgpu.card.Window.close() }
+    let f = bloodgpu.flood.Flood.new()
+    f.set_word(b"BLOOD")
+    let began = std.perf.now_ns()
+    let before = began
+    let told = began
+    let typed: u64 = 0
+    let owed: f32 = 0.0
+    let frames: u64 = 0
+    let busy: u64 = 0
+    while true {
+        let code: u32 = 0
+        let x: f32 = 0.0
+        let y: f32 = 0.0
+        while true {
+            let kind = bloodgpu.card.Window.event(mut code, mut x, mut y)
+            if kind == 0 { break }
+            let now = std.perf.now_ns()
+            if kind == 1 { return }
+            if kind == 2 && code < 128 {
+                // After a pause, typing starts a new word.
+                let word: Vec<u8> = if typed == 0 || now - typed > 2500000000 { [] } else { f.word.clone() }
+                word.push(code.to_u8())
+                f.set_word(word)
+                typed = now
+            }
+            if kind == 3 {
+                if code == QUIT { return }
+                if code == TAB { f.p.liquid = (f.p.liquid + 1) % 4 }
+                if code == ENTER { f.open = true }
+                if code == F11 { bloodgpu.card.Window.full() }
+                if code == LEFT { f.p.tilt = -0.8 }
+                if code == RIGHT { f.p.tilt = 0.8 }
+                if code == ERASE {
+                    let word = f.word.clone()
+                    let _ = word.pop() ?? 0
+                    f.set_word(word)
+                    typed = now
+                }
+            }
+            if kind == 4 && (code == LEFT || code == RIGHT) { f.p.tilt = 0.0 }
+            if kind == 5 {
+                f.pouring = true
+                f.brush_x = x * f.p.w
+                f.brush_y = y * bloodgpu.flood.TALL
+            }
+            if kind == 6 { f.pouring = false }
+        }
+
+        let size = bloodgpu.card.Window.size()
+        let wide = std.num.clamp(size >> 32, 64, 7680)
+        let high = std.num.clamp(size & 0xFFFFFFFF, 64, 4320)
+        f.fit(wide, high)
+
+        let now = std.perf.now_ns()
+        owed = std.f32.min(owed + (now - before).to_f32() / 1.0e9 * bloodgpu.flood.PACE, 12.0)
+        before = now
+        let steps = owed.to_u64()
+        owed -= steps.to_f32()
+        f.run(steps)
+        f.draw()
+        bloodgpu.card.Card.wait()
+        busy += std.perf.now_ns() - now
+        if trouble() { return }
+        if bloodgpu.card.Window.show(f.pixels, wide.to_u32(), high.to_u32()) != 0 { return }
+        frames += 1
+
+        if now - told > 1000000000 {
+            let rate = frames * 1000000000 / (now - told)
+            let title = "Bloodfall: ${f.n} drops, $rate fps, ${busy / frames / 1000} us of GPU a frame"
+            bloodgpu.card.Window.title(std.bytes.of_str(title))
+            if seconds > 0 { std.sys.Stdio.eprintln("$title, ${wide}x${high}") }
+            told = now
+            frames = 0
+            busy = 0
+        }
+        if seconds > 0 && now - began > seconds * 1000000000 { return }
+    }
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let args = std.os.args()
+    provide { bloodgpu.card.Card, bloodgpu.card.Window } {
+        match args.get_cloned(0) ?? "" {
+            "" => play(0),
+            "time" => play(number(args, 1, 10)),
+            "shot" => shot(args)?,
+            "bench" => bench(args),
+            _ => std.sys.Stdio.eprintln("usage: bloodfall-gpu [time SECONDS | shot STEPS WIDTH HEIGHT WORD LIQUID | bench WIDTH HEIGHT]"),
+        }
+    }
+}

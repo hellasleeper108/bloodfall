@@ -1,0 +1,145 @@
+/// The terminal half: pictures out as half blocks, keys and mouse in.
+namespace bloodfall.term
+
+@derive(Copy, Eq, Show)
+pub enum Key {
+    Char(u8),
+    Erase,
+    Enter,
+    Tab,
+    Left,
+    Right,
+    Level,
+    Quit,
+    /// A cell counted from zero, and whether the left button is down.
+    Mouse { x: u64, y: u64, down: bool },
+}
+
+/// Reads a number at `at`. Returns it and the place after its last digit.
+fn digits(b: [u8], at: u64) -> (u64, u64) {
+    let i = at
+    let n: u64 = 0
+    while i < b.len() && b[i] >= '0' && b[i] <= '9' {
+        n = std.num.min(n * 10 + (b[i] - '0').to_u64(), 100000)
+        i += 1
+    }
+    (n, i)
+}
+
+/// Turns one read from a raw terminal into keys. Anything it doesn't know, it skips.
+pub fn decode(b: [u8]) -> Vec<Key> {
+    let keys: Vec<Key> = []
+    if b.len() == 1 && b[0] == 27 {
+        keys.push(.Quit)
+        return keys
+    }
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        i += 1
+        if c == 27 {
+            if i >= b.len() || (b[i] != '[' && b[i] != 'O') { continue }
+            i += 1
+            if i < b.len() && b[i] == '<' {
+                let (button, a) = digits(b, i + 1)
+                let (x, d) = digits(b, a + 1)
+                let (y, e) = digits(b, d + 1)
+                if e < b.len() && button & 64 == 0 && x > 0 && y > 0 {
+                    keys.push(.Mouse { x: x - 1, y: y - 1, down: b[e] == 'M' && button & 3 == 0 })
+                }
+                i = e + 1
+            } else {
+                // Parameters, then one final byte.
+                while i < b.len() && b[i] < '@' { i += 1 }
+                if i < b.len() {
+                    match b[i] {
+                        'C' => keys.push(.Right),
+                        'D' => keys.push(.Left),
+                        'A' | 'B' => keys.push(.Level),
+                        _ => {}
+                    }
+                    i += 1
+                }
+            }
+        } else if c == 3 || c == 4 {
+            keys.push(.Quit)
+        } else if c == 8 || c == 127 {
+            keys.push(.Erase)
+        } else if c == 13 || c == 10 {
+            keys.push(.Enter)
+        } else if c == 9 {
+            keys.push(.Tab)
+        } else if c >= 32 && c < 127 {
+            keys.push(.Char(c))
+        }
+    }
+    keys
+}
+
+/// Averages each `by` x `by` block of `big` into one pixel of `small`.
+pub fn shrink(big: [u32], mut small: [u32], wide: u64, high: u64, by: u64) {
+    let area = (by * by).to_u32()
+    for y in 0..high {
+        for x in 0..wide {
+            let r: u32 = 0
+            let g: u32 = 0
+            let b: u32 = 0
+            for sy in 0..by {
+                let row = (y * by + sy) * wide * by + x * by
+                for sx in 0..by {
+                    let p = big[row + sx]
+                    r += p & 255
+                    g += (p >> 8) & 255
+                    b += (p >> 16) & 255
+                }
+            }
+            small[y * wide + x] = (r / area) | ((g / area) << 8) | ((b / area) << 16)
+        }
+    }
+}
+
+fn color(mut out: std.bytes.Bytes, lead: str, p: u32) {
+    out.push_str(lead)
+    out.push_u64((p & 255).to_u64())
+    out.push_byte(';')
+    out.push_u64(((p >> 8) & 255).to_u64())
+    out.push_byte(';')
+    out.push_u64(((p >> 16) & 255).to_u64())
+    out.push_byte('m')
+}
+
+/// Writes the cells that differ from `last`, two pixels to a cell, and remembers them there.
+pub fn paint(px: [u32], mut last: [u64], cols: u64, rows: u64, mut out: std.bytes.Bytes) {
+    let front: u64 = 0xFFFFFFFF
+    let back: u64 = 0xFFFFFFFF
+    for y in 0..rows {
+        let there = false
+        for x in 0..cols {
+            let top = px[y * 2 * cols + x] & 0xFFFFFF
+            let low = px[(y * 2 + 1) * cols + x] & 0xFFFFFF
+            let cell = (top.to_u64() << 32) | low.to_u64()
+            if last[y * cols + x] == cell {
+                there = false
+                continue
+            }
+            last[y * cols + x] = cell
+            if !there {
+                out.push_str("\x1b[")
+                out.push_u64(y + 1)
+                out.push_byte(';')
+                out.push_u64(x + 1)
+                out.push_byte('H')
+                there = true
+            }
+            if front != top.to_u64() {
+                color(mut out, "\x1b[38;2;", top)
+                front = top.to_u64()
+            }
+            if back != low.to_u64() {
+                color(mut out, "\x1b[48;2;", low)
+                back = low.to_u64()
+            }
+            out.push_str("▀")
+        }
+    }
+}

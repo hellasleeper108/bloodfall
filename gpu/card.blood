@@ -1,0 +1,28 @@
+/// The graphics card, as `shim.c` offers it.
+namespace bloodgpu.card
+
+pub extern service Card {
+    fn open() -> i32 = "bf_gpu_open";
+    fn error(mut out: [u8]) -> u64 = "bf_gpu_error";
+    fn name(mut out: [u8]) -> u64 = "bf_gpu_name";
+    fn kernel(name: [u8]) -> u64 = "bf_gpu_kernel";
+    fn alloc(words: u64) -> u64 = "bf_gpu_alloc";
+    fn free(at: u64) = "bf_gpu_free";
+    fn fill(at: u64, value: u32, words: u64) = "bf_gpu_fill";
+    fn put(at: u64, words: [u32]) = "bf_gpu_put";
+    fn get(mut words: [u32], at: u64) = "bf_gpu_get";
+    fn run(kernel: u64, count: u64, args: [u64]) = "bf_gpu_run";
+    fn wait() = "bf_gpu_wait";
+    fn trap() -> u32 = "bf_gpu_trap";
+}
+
+pub extern service Window {
+    fn open(w: i32, h: i32) -> i32 = "bf_window_open";
+    fn error(mut out: [u8]) -> u64 = "bf_window_error";
+    fn size() -> u64 = "bf_window_size";
+    fn title(text: [u8]) = "bf_window_title";
+    fn full() = "bf_window_full";
+    fn event(mut code: u32, mut x: f32, mut y: f32) -> u32 = "bf_window_event";
+    fn show(pixels: u64, w: u32, h: u32) -> i32 = "bf_window_show";
+    fn close() = "bf_window_close";
+}

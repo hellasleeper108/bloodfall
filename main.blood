@@ -1,0 +1,150 @@
+/// Bloodfall in a terminal: type a word, and it bleeds.
+namespace bloodfall
+
+const SEED: u32 = 1984
+const HELP: str = " type a word | drag to pour | left/right tilt | enter drain | tab liquid | esc quit "
+
+fn number(args: Vec<str>, at: u64, otherwise: u64) -> u64 {
+    std.num.parse_u64(args.get_cloned(at) ?? "") ?? otherwise
+}
+
+/// `bloodfall shot FRAMES WIDTH HEIGHT WORD LIQUID`: one frame, as a PPM picture on stdout.
+fn shot(args: Vec<str>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let wide = std.num.clamp(number(args, 2, 960), 16, 960)
+    let high = std.num.clamp(number(args, 3, 540), 16, 540)
+    let w = bloodfall.sim.World.boxed(100.0 * wide.to_f32() / high.to_f32(), SEED)
+    let world: [bloodfall.sim.World] = w.view_of_mut()
+    if args.len() > 4 { world[0].set_word(args[4]) }
+    world[0].liquid = (number(args, 5, 0) % 4).to_u32()
+    for _ in 0..number(args, 1, 600) { world[0].step() }
+    let field = Vec.filled<f32>(bloodfall.draw.FIELD, 0.0)
+    let kept = Vec.filled<u32>(bloodfall.draw.ROOM, 0)
+    let picture = Vec.filled<u32>(wide * high, 0)
+    bloodfall.draw.render(world[0], mut field, mut kept, mut picture, wide, high)
+    let ppm = std.bytes.Bytes.with_capacity(wide * high * 3 + 32)
+    ppm.push_str("P6 $wide $high 255\n")
+    for p in picture {
+        ppm.push_byte((p & 255).to_u8())
+        ppm.push_byte(((p >> 8) & 255).to_u8())
+        ppm.push_byte(((p >> 16) & 255).to_u8())
+    }
+    std.sys.Stdio.write_out(ppm)?
+}
+
+/// `bloodfall print FRAMES`: the fingerprint of the world after that many frames.
+fn print(args: Vec<str>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let w = bloodfall.sim.World.boxed(100.0 * 960.0 / 540.0, SEED)
+    let world: [bloodfall.sim.World] = w.view_of_mut()
+    for _ in 0..number(args, 1, 600) { world[0].step() }
+    let out = std.bytes.Bytes.new()
+    out.push_u64(world[0].fingerprint())
+    out.push_byte('\n')
+    std.sys.Stdio.write_out(out)?
+}
+
+fn play() needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError } {
+    let tty = std.os.from_raw(0)
+    defer { let _ = std.os.into_raw(move tty) }
+    let was = std.sys.Tty.raw_mode(tty)?
+    defer { std.sys.Tty.restore(tty, was) ?? () }
+    // Other screen, no cursor, no wrapping, mouse with drags.
+    std.sys.Stdio.write_out("\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?1002h\x1b[?1006h\x1b[2J")?
+    defer { std.sys.Stdio.write_out("\x1b[?1006l\x1b[?1002l\x1b[?7h\x1b[?25h\x1b[0m\x1b[?1049l") ?? () }
+
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+
+    let w = bloodfall.sim.World.boxed(178.0, SEED)
+    let world: [bloodfall.sim.World] = w.view_of_mut()
+    let field = Vec.filled<f32>(bloodfall.draw.FIELD, 0.0)
+    let kept = Vec.filled<u32>(bloodfall.draw.ROOM, 0)
+    let big: Vec<u32> = []
+    let small: Vec<u32> = []
+    let last: Vec<u64> = []
+    let events: Vec<std.sys.PollEvent> = []
+    let input = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    let cols: u64 = 0
+    let rows: u64 = 0
+    let by: u64 = 1
+    let beat: u64 = 33333333
+    let next = std.sys.Clock.now()
+
+    while true {
+        let size = std.sys.Tty.winsize(tty)?
+        let new_cols = std.num.clamp(size.cols.to_u64(), 20, 480)
+        let new_rows = std.num.clamp(size.rows.to_u64(), 8, 160) - 1
+        if new_cols != cols || new_rows != rows {
+            cols = new_cols
+            rows = new_rows
+            by = 3
+            while by > 1 && cols * rows * 2 * by * by > bloodfall.draw.PIXELS { by -= 1 }
+            big = Vec.filled<u32>(cols * rows * 2 * by * by, 0)
+            small = Vec.filled<u32>(cols * rows * 2, 0)
+            last = Vec.filled<u64>(cols * rows, std.u64.MAX)
+            world[0].reset(50.0 * cols.to_f32() / rows.to_f32(), SEED)
+            out.push_str("\x1b[0m\x1b[2J")
+        }
+
+        world[0].step()
+        world[0].step()
+        bloodfall.draw.render(world[0], mut field, mut kept, mut big, cols * by, rows * 2 * by)
+        bloodfall.term.shrink(big, mut small, cols, rows * 2, by)
+        // Hold the picture until the whole frame has arrived.
+        out.push_str("\x1b[?2026h")
+        bloodfall.term.paint(small, mut last, cols, rows, mut out)
+        out.push_str("\x1b[${rows + 1};1H\x1b[0;2m")
+        out.push_str(HELP[0..std.num.min(HELP.len(), cols)])
+        out.push_str("\x1b[?2026l")
+        std.sys.Stdio.write_out(out)?
+        out.clear()
+
+        next += beat
+        let now = std.sys.Clock.now()
+        if now > next { next = now }
+        events.clear()
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(next - now))?
+        if events.len() > 0 {
+            input.clear()
+            if std.sys.Stdio.read_in(mut input)? == 0 { return }
+            for key in bloodfall.term.decode(input.view_of()) {
+                match key {
+                    .Char(c) => world[0].type_char(c),
+                    .Erase => world[0].backspace(),
+                    .Enter => world[0].pull_plug(),
+                    .Tab => world[0].liquid = (world[0].liquid + 1) % 4,
+                    .Left => world[0].lean(world[0].tilt - 0.35),
+                    .Right => world[0].lean(world[0].tilt + 0.35),
+                    .Level => world[0].lean(0.0),
+                    .Quit => return,
+                    .Mouse { x, y, down } => {
+                        let unit = 50.0 / rows.to_f32()
+                        world[0].aim((x.to_f32() + 0.5) * unit, (y.to_f32() * 2.0 + 1.0) * unit, down)
+                    }
+                }
+            }
+            // A key ended the wait early, so sit out the rest of the frame.
+            let after = std.sys.Clock.now()
+            if after < next { std.sys.Clock.sleep(std.time.nanos(next - after)) }
+        }
+    }
+}
+
+pub fn main() needs {
+    std.sys.Stdio, std.sys.Env, std.sys.Tty, std.sys.Clock, std.sys.Poll
+} fails { std.sys.IoError } {
+    let args = std.os.args()
+    match args.get_cloned(0) ?? "" {
+        "shot" => shot(args)?,
+        "print" => print(args)?,
+        "" => {
+            if std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) {
+                play()?
+            } else {
+                std.sys.Stdio.eprintln("bloodfall draws in a terminal; run it in one")
+            }
+        }
+        _ => std.sys.Stdio.eprintln("usage: bloodfall [shot FRAMES WIDTH HEIGHT WORD LIQUID | print FRAMES]"),
+    }
+}

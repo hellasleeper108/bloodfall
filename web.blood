@@ -1,0 +1,51 @@
+/// The browser's side of Bloodfall. JavaScript owns the memory, a `World` and some
+/// picture buffers, and passes their addresses in. Every drop and every pixel is worked out here.
+namespace bloodfall.web
+
+@export("bf_world_size")
+pub fn world_size() -> u32 { std.mem.size_of<bloodfall.sim.World>().to_u32() }
+
+@export("bf_reset")
+pub fn reset(mut w: bloodfall.sim.World, width: f32, seed: u32) {
+    w.reset(width, seed)
+}
+
+@export("bf_step")
+pub fn step(mut w: bloodfall.sim.World) { w.step() }
+
+@export("bf_render")
+pub fn render(
+    w: bloodfall.sim.World, mut field: [f32], mut kept: [u32], mut out: [u32], wide: u32, high: u32,
+) {
+    bloodfall.draw.render(w, mut field, mut kept, mut out, wide.to_u64(), high.to_u64())
+}
+
+/// Types a character; 8 is backspace.
+@export("bf_key")
+pub fn key(mut w: bloodfall.sim.World, c: u32) {
+    if c == 8 { w.backspace() } else if c < 128 { w.type_char(c.to_u8()) }
+}
+
+@export("bf_word")
+pub fn word(mut w: bloodfall.sim.World, text: [u8]) { w.set_word(text) }
+
+@export("bf_brush")
+pub fn brush(mut w: bloodfall.sim.World, x: f32, y: f32, on: u32) { w.aim(x, y, on != 0) }
+
+@export("bf_tilt")
+pub fn tilt(mut w: bloodfall.sim.World, amount: f32) { w.lean(amount) }
+
+@export("bf_plug")
+pub fn plug(mut w: bloodfall.sim.World) { w.pull_plug() }
+
+@export("bf_liquid")
+pub fn liquid(mut w: bloodfall.sim.World, which: u32) { w.liquid = which % 4 }
+
+@export("bf_count")
+pub fn count(w: bloodfall.sim.World) -> u32 { w.n }
+
+@export("bf_fingerprint")
+pub fn fingerprint(w: bloodfall.sim.World) -> u64 { w.fingerprint() }
+
+@export("bf_lawful")
+pub fn lawful(w: bloodfall.sim.World) -> u32 { if w.lawful() { 1 } else { 0 } }

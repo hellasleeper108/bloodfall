@@ -1,0 +1,601 @@
+/// Bloodfall's fluid: thousands of sticky drops falling on a word.
+///
+/// The solver is double-density relaxation (Clavet, Beaudoin and Poulin, "Particle-based
+/// Viscoelastic Fluid Simulation", 2005). Letters are a signed distance field, so any word is
+/// solid as soon as it is typed.
+///
+/// `World` is one flat block of memory: no heap, no pointers. The terminal build keeps it in a
+/// `Box`, and the browser build hands the same struct to JavaScript as an opaque address.
+namespace bloodfall.sim
+
+/// The most drops alive at once.
+pub const MAX: u64 = 5000
+/// The world is 100 units tall and `World.w` wide, at most 200.
+pub const TALL: f32 = 100.0
+/// The distance field has a cell and a half to a unit.
+pub const FINE: f32 = 1.5
+pub const GW: u64 = 300
+pub const GH: u64 = 150
+/// How far drops feel each other, which is also the side of a neighbour-search cell.
+pub const REACH: f32 = 3.0
+pub const CW: u64 = 72
+pub const CH: u64 = 42
+pub const LONGEST: u64 = 12
+/// How close a drop's centre may come to a wall.
+pub const SKIN: f32 = 1.05
+
+const SUBSTEPS: u64 = 2
+const GRAVITY: f32 = 0.0125
+const REST: f32 = 3.4
+const STIFF: f32 = 0.030
+const STIFF_NEAR: f32 = 0.085
+const SYRUP: f32 = 0.055
+const FASTEST: f32 = 1.3
+const NEAR_MAX: u64 = 64
+
+@repr(C)
+pub struct World {
+    w: f32
+    tilt: f32
+    brush_x: f32
+    brush_y: f32
+    brush_on: u32
+    n: u32
+    poured: u32
+    drained: u32
+    rng: u32
+    frame: u32
+    last_key: u32
+    open: u32
+    liquid: u32
+    word_len: u32
+    word: [u8; 16]
+    px: [f32; 5000]
+    py: [f32; 5000]
+    vx: [f32; 5000]
+    vy: [f32; 5000]
+    ox: [f32; 5000]
+    oy: [f32; 5000]
+    tmp: [f32; 5000]
+    key: [u32; 5000]
+    slot: [u32; 5000]
+    head: [u32; 3025]
+    sdf: [f32; 45000]
+    stain: [f32; 45000]
+    work: [f32; 45000]
+}
+
+fn World.new(width: f32, seed: u32) -> World {
+    let w = World {
+        w: 178.0, tilt: 0.0, brush_x: 0.0, brush_y: 0.0, brush_on: 0, n: 0, poured: 0, drained: 0,
+        rng: 1, frame: 0, last_key: 0, open: 0, liquid: 0, word_len: 0, word: [0; 16],
+        px: [0.0; 5000], py: [0.0; 5000], vx: [0.0; 5000], vy: [0.0; 5000],
+        ox: [0.0; 5000], oy: [0.0; 5000], tmp: [0.0; 5000], key: [0; 5000], slot: [0; 5000],
+        head: [0; 3025], sdf: [0.0; 45000], stain: [0.0; 45000], work: [0.0; 45000],
+    }
+    w.reset(width, seed)
+    w
+}
+
+/// A new world on the heap. It is large, so take care not to keep copies on the stack.
+@inline(never)
+pub fn World.boxed(width: f32, seed: u32) -> std.Box<World> { std.Box.new(World.new(width, seed)) }
+
+/// Empties the world and writes BLOOD in it. Works on memory with anything in it.
+pub fn World.reset(mut w: World, width: f32, seed: u32) {
+    w.w = if width.is_finite() { width.clamp(60.0, 200.0) } else { 178.0 }
+    w.tilt = 0.0
+    w.brush_x = 0.0
+    w.brush_y = 0.0
+    w.brush_on = 0
+    w.n = 0
+    w.poured = 0
+    w.drained = 0
+    w.rng = seed | 1
+    w.frame = 0
+    w.last_key = 0
+    w.open = 0
+    w.liquid = 0
+    for i in 0..MAX {
+        w.px[i] = 0.0
+        w.py[i] = 0.0
+        w.vx[i] = 0.0
+        w.vy[i] = 0.0
+    }
+    w.set_word("BLOOD")
+}
+
+/// Drops alive now.
+pub fn World.count(w: World) -> u64 { w.n.to_u64() }
+
+@overflow(wrap)
+fn World.random(mut w: World) -> f32 {
+    let x = w.rng
+    x = x ^ (x << 13)
+    x = x ^ (x >> 17)
+    x = x ^ (x << 5)
+    w.rng = x
+    (x >> 8).to_f32() / 16777216.0
+}
+
+// ── Words ──────────────────────────────────────────────────────────────────────────────────────
+
+/// Replaces the word. Keeps the first `LONGEST` characters the font can draw.
+pub fn World.set_word(mut w: World, text: [u8]) {
+    let len: u64 = 0
+    for raw in text {
+        let c = bloodfall.font.upper(raw)
+        if len < LONGEST && (c == ' ' || bloodfall.font.glyph(c).is_some()) {
+            w.word[len] = c
+            len += 1
+        }
+    }
+    w.word_len = len.to_u32()
+    w.carve()
+}
+
+/// Types one character. After a pause, typing starts a new word.
+pub fn World.type_char(mut w: World, raw: u8) {
+    let c = bloodfall.font.upper(raw)
+    if !(c == ' ' || bloodfall.font.glyph(c).is_some()) { return }
+    let len = w.word_len.to_u64()
+    if w.last_key == 0 || w.frame - w.last_key > 150 { len = 0 }
+    if len >= LONGEST { return }
+    w.word[len] = c
+    w.word_len = (len + 1).to_u32()
+    w.last_key = std.num.max(w.frame, 1)
+    w.carve()
+}
+
+pub fn World.backspace(mut w: World) {
+    if w.word_len == 0 { return }
+    w.word_len -= 1
+    w.last_key = std.num.max(w.frame, 1)
+    w.carve()
+}
+
+/// Rebuilds the distance field from the word: negative inside a letter, positive outside.
+fn World.carve(mut w: World) {
+    let far: f32 = 1000.0
+    let len = w.word_len.to_u64()
+    for i in 0..GW * GH {
+        w.sdf[i] = far
+        w.work[i] = 0.0
+        w.stain[i] = 0.0
+    }
+    if len == 0 { return }
+    let columns = (len * 6 - 1).to_f32()
+    let size = std.f32.min(w.w * 0.84 / columns, 5.2)
+    let left = (w.w - columns * size) * 0.5
+    let top = 44.0 - size * 3.5
+    // `sdf` starts as "distance to ink" and `work` as "distance to blank", 0 or far.
+    for gy in 0..GH {
+        for gx in 0..GW {
+            let col = ((gx.to_f32() + 0.5) / FINE - left) / size
+            let row = ((gy.to_f32() + 0.5) / FINE - top) / size
+            if col >= 0.0 && row >= 0.0 && col < columns && row < 7.0 {
+                let c = col.to_u64()
+                if bloodfall.font.ink(w.word[c / 6], c % 6, row.to_u64()) {
+                    w.sdf[gy * GW + gx] = 0.0
+                    w.work[gy * GW + gx] = far
+                }
+            }
+        }
+    }
+    sweep(mut w.sdf)
+    sweep(mut w.work)
+    // Cells become units here. Growing the shape a little rounds its corners.
+    for i in 0..GW * GH { w.sdf[i] = (w.sdf[i] - w.work[i]) / FINE - 0.55 }
+    for _ in 0..2 { soften(mut w.sdf, mut w.work) }
+}
+
+/// Two-pass chamfer distance transform.
+fn sweep(mut d: [f32; 45000]) {
+    let side: f32 = 1.0
+    let diag: f32 = 1.4142135
+    for y in 0..GH {
+        for x in 0..GW {
+            let i = y * GW + x
+            let v = d[i]
+            if x > 0 { v = std.f32.min(v, d[i - 1] + side) }
+            if y > 0 {
+                v = std.f32.min(v, d[i - GW] + side)
+                if x > 0 { v = std.f32.min(v, d[i - GW - 1] + diag) }
+                if x + 1 < GW { v = std.f32.min(v, d[i - GW + 1] + diag) }
+            }
+            d[i] = v
+        }
+    }
+    for yy in 0..GH {
+        for xx in 0..GW {
+            let x = GW - 1 - xx
+            let y = GH - 1 - yy
+            let i = y * GW + x
+            let v = d[i]
+            if x + 1 < GW { v = std.f32.min(v, d[i + 1] + side) }
+            if y + 1 < GH {
+                v = std.f32.min(v, d[i + GW] + side)
+                if x + 1 < GW { v = std.f32.min(v, d[i + GW + 1] + diag) }
+                if x > 0 { v = std.f32.min(v, d[i + GW - 1] + diag) }
+            }
+            d[i] = v
+        }
+    }
+}
+
+/// One small blur, which turns chamfer facets into curves.
+fn soften(mut d: [f32; 45000], mut t: [f32; 45000]) {
+    for i in 0..GW * GH { t[i] = d[i] }
+    for y in 1..GH - 1 {
+        for x in 1..GW - 1 {
+            let i = y * GW + x
+            d[i] = t[i] * 0.25 + (t[i - 1] + t[i + 1] + t[i - GW] + t[i + GW]) * 0.125
+                + (t[i - GW - 1] + t[i - GW + 1] + t[i + GW - 1] + t[i + GW + 1]) * 0.0625
+        }
+    }
+}
+
+@derive(Copy)
+pub struct Wall { d: f32, nx: f32, ny: f32 }
+
+/// The distance to the nearest letter, and the way out of it.
+pub fn World.wall(w: World, x: f32, y: f32) -> Wall {
+    let gx = (x * FINE - 0.5).clamp(0.0, 298.0)
+    let gy = (y * FINE - 0.5).clamp(0.0, 148.0)
+    let ix = gx.to_u64()
+    let iy = gy.to_u64()
+    let fx = gx - ix.to_f32()
+    let fy = gy - iy.to_f32()
+    let i = iy * GW + ix
+    let a = w.sdf[i]
+    let b = w.sdf[i + 1]
+    let c = w.sdf[i + GW]
+    let e = w.sdf[i + GW + 1]
+    let dx = (b - a) * (1.0 - fy) + (e - c) * fy
+    let dy = (c - a) * (1.0 - fx) + (e - b) * fx
+    let len = (dx * dx + dy * dy).sqrt() + 0.000001
+    let top = a + (b - a) * fx
+    let bottom = c + (e - c) * fx
+    Wall { d: top + (bottom - top) * fy, nx: dx / len, ny: dy / len }
+}
+
+/// Only the distance to the nearest letter, for shadows.
+pub fn World.gap(w: World, x: f32, y: f32) -> f32 {
+    let ix = (x * FINE).clamp(0.0, 299.0).to_u64()
+    let iy = (y * FINE).clamp(0.0, 149.0).to_u64()
+    w.sdf[iy * GW + ix]
+}
+
+// ── Pouring and draining ───────────────────────────────────────────────────────────────────────
+
+/// The most drops this world holds. Narrow worlds hold fewer, so the pool stays below the word.
+pub fn World.limit(w: World) -> u64 { std.num.min((w.w * 28.0).to_u64(), MAX) }
+
+fn World.pour(mut w: World, x: f32, y: f32, vx: f32, vy: f32) {
+    let i = w.n.to_u64()
+    if i >= w.limit() { return }
+    w.px[i] = x.clamp(SKIN, w.w - SKIN)
+    w.py[i] = y.clamp(-4.0, TALL - SKIN)
+    w.vx[i] = vx
+    w.vy[i] = vy
+    w.n += 1
+    w.poured += 1
+}
+
+fn World.emit(mut w: World) {
+    let t = w.frame.to_f32() / 60.0
+    let spouts: [f32; 3] = [
+        0.5 + 0.40 * (t * 0.31).sin(),
+        0.5 + 0.36 * (t * 0.23 + 2.1).sin(),
+        0.5 + 0.44 * (t * 0.17 + 4.0).sin(),
+    ]
+    for s in 0..3u64 {
+        // Each spout swells and thins, so the streams break into ropes and beads.
+        let flow = 0.5 + 0.5 * (t * (0.9 + s.to_f32() * 0.37) + s.to_f32() * 2.0).sin()
+        let drops: u64 = if flow > 0.66 { 3 } else { if flow > 0.3 { 2 } else { if w.frame % 3 == 0 { 1 } else { 0 } } }
+        for k in 0..drops {
+            let spread = (k.to_f32() - (drops.to_f32() - 1.0) * 0.5) * 1.1
+            let jitter = (w.random() - 0.5) * 0.35
+            w.pour(spouts[s] * w.w + spread + jitter, -2.0 - w.random(), 0.0, 0.35)
+        }
+    }
+    if w.brush_on != 0 {
+        for _ in 0..5 {
+            let dx = (w.random() - 0.5) * 5.0
+            let dy = (w.random() - 0.5) * 5.0
+            w.pour(w.brush_x + dx, w.brush_y + dy, 0.0, 0.1)
+        }
+    }
+}
+
+/// Aims the hand-held pour, or stops it.
+pub fn World.aim(mut w: World, x: f32, y: f32, on: bool) {
+    let good = x.is_finite() && y.is_finite()
+    w.brush_x = if good { x } else { 0.0 }
+    w.brush_y = if good { y } else { 0.0 }
+    w.brush_on = if on && good { 1 } else { 0 }
+}
+
+/// Tips the room: -1 is hard left, 1 is hard right.
+pub fn World.lean(mut w: World, amount: f32) {
+    w.tilt = if amount.is_finite() { amount.clamp(-1.0, 1.0) } else { 0.0 }
+}
+
+/// Opens the drain. It shuts by itself when the pool is low.
+pub fn World.pull_plug(mut w: World) { w.open = 1 }
+
+fn World.drain(mut w: World) {
+    let n = w.count()
+    let limit = w.limit()
+    if n > limit * 24 / 25 { w.open = 1 }
+    if n < limit / 5 { w.open = 0 }
+    let i: u64 = 0
+    while i < n {
+        if w.py[i] > TALL + 3.0 {
+            n -= 1
+            w.px[i] = w.px[n]
+            w.py[i] = w.py[n]
+            w.vx[i] = w.vx[n]
+            w.vy[i] = w.vy[n]
+            w.drained += 1
+        } else {
+            i += 1
+        }
+    }
+    w.n = n.to_u32()
+}
+
+// ── Physics ────────────────────────────────────────────────────────────────────────────────────
+
+/// Advances one sixtieth of a second.
+pub fn World.step(mut w: World) {
+    w.emit()
+    for _ in 0..SUBSTEPS { w.substep() }
+    w.drain()
+    w.creep()
+    w.frame += 1
+}
+
+fn column(x: f32) -> u64 { (x / REACH + 1.0).clamp(1.0, 70.0).to_u64() }
+fn line(y: f32) -> u64 { ((y + 6.0) / REACH + 1.0).clamp(1.0, 40.0).to_u64() }
+
+/// Sorts drops by cell so neighbours sit side by side in memory.
+fn World.bin(mut w: World) {
+    let n = w.count()
+    for c in 0..CW * CH + 1 { w.head[c] = 0 }
+    for i in 0..n {
+        let c = line(w.py[i]) * CW + column(w.px[i])
+        w.key[i] = c.to_u32()
+        w.head[c + 1] += 1
+    }
+    for c in 0..CW * CH { w.head[c + 1] += w.head[c] }
+    // `head[c]` is now where cell c starts. Hand out slots, then shift the starts back.
+    for i in 0..n {
+        let c = w.key[i].to_u64()
+        w.slot[i] = w.head[c]
+        w.head[c] += 1
+    }
+    for back in 0..CW * CH {
+        let c = CW * CH - back
+        w.head[c] = w.head[c - 1]
+    }
+    w.head[0] = 0
+    shuffle(mut w.px, mut w.tmp, w.slot, n)
+    shuffle(mut w.py, mut w.tmp, w.slot, n)
+    shuffle(mut w.vx, mut w.tmp, w.slot, n)
+    shuffle(mut w.vy, mut w.tmp, w.slot, n)
+    shuffle(mut w.ox, mut w.tmp, w.slot, n)
+    shuffle(mut w.oy, mut w.tmp, w.slot, n)
+    for c in 0..CW * CH {
+        for i in w.head[c].to_u64()..w.head[c + 1].to_u64() { w.key[i] = c.to_u32() }
+    }
+}
+
+fn shuffle(mut a: [f32; 5000], mut t: [f32; 5000], slot: [u32; 5000], n: u64) {
+    for i in 0..n { t[slot[i].to_u64()] = a[i] }
+    for i in 0..n { a[i] = t[i] }
+}
+
+fn World.substep(mut w: World) {
+    let n = w.count()
+    let pull_x = GRAVITY * w.tilt.clamp(-1.0, 1.0)
+    for i in 0..n {
+        w.vx[i] += pull_x
+        w.vy[i] += GRAVITY
+        w.ox[i] = w.px[i]
+        w.oy[i] = w.py[i]
+        w.px[i] += w.vx[i]
+        w.py[i] += w.vy[i]
+    }
+    w.bin()
+    w.relax()
+    w.collide()
+    w.thicken()
+}
+
+/// Pushes crowded drops apart and pulls lonely ones together.
+fn World.relax(mut w: World) {
+    let near: [u32; 64] = [0; 64]
+    let nx: [f32; 64] = [0.0; 64]
+    let ny: [f32; 64] = [0.0; 64]
+    let nq: [f32; 64] = [0.0; 64]
+    for i in 0..w.count() {
+        let x = w.px[i]
+        let y = w.py[i]
+        let c = w.key[i].to_u64()
+        let found: u64 = 0
+        let density: f32 = 0.0
+        let crowding: f32 = 0.0
+        for r in 0..3u64 {
+            let first = c + r * CW - CW - 1
+            for j in w.head[first].to_u64()..w.head[first + 3].to_u64() {
+                let dx = w.px[j] - x
+                let dy = w.py[j] - y
+                let d2 = dx * dx + dy * dy
+                if d2 < REACH * REACH && j != i && found < NEAR_MAX {
+                    let d = d2.sqrt()
+                    let q = 1.0 - d / REACH
+                    // Two drops in one place part along a direction set by their order.
+                    let inv = if d > 0.0001 { 1.0 / d } else { 0.0 }
+                    near[found] = j.to_u32()
+                    nx[found] = if d > 0.0001 { dx * inv } else { if j > i { 1.0 } else { -1.0 } }
+                    ny[found] = dy * inv
+                    nq[found] = q
+                    found += 1
+                    density += q * q
+                    crowding += q * q * q
+                }
+            }
+        }
+        let press = std.f32.max(STIFF * (density - REST), -0.022)
+        let shove = STIFF_NEAR * crowding
+        let mx: f32 = 0.0
+        let my: f32 = 0.0
+        for k in 0..found {
+            let q = nq[k]
+            let push = (press * q + shove * q * q) * 0.5
+            let j = near[k].to_u64()
+            w.px[j] += nx[k] * push
+            w.py[j] += ny[k] * push
+            mx -= nx[k] * push
+            my -= ny[k] * push
+        }
+        w.px[i] += mx
+        w.py[i] += my
+    }
+}
+
+/// Keeps drops out of letters and inside the frame, then reads velocity off the distance moved.
+fn World.collide(mut w: World) {
+    let right = w.w - SKIN
+    let mid = w.w * 0.5
+    for i in 0..w.count() {
+        let x = w.px[i]
+        let y = w.py[i]
+        let grip: f32 = 0.0
+        let hit = w.wall(x, y)
+        if hit.d < SKIN {
+            let out = std.f32.min(SKIN - hit.d, 1.6)
+            x += hit.nx * out
+            y += hit.ny * out
+            grip = 0.10
+            w.wet(x - hit.nx * (SKIN + 0.7), y - hit.ny * (SKIN + 0.7))
+        } else if hit.d < SKIN + 0.9 {
+            // A little cling lets blood run along the underside of a letter before it lets go.
+            x -= hit.nx * 0.008
+            y -= hit.ny * 0.008
+            grip = 0.03
+        }
+        x = x.clamp(SKIN, right)
+        let over_drain = w.open != 0 && (x - mid).abs() < 7.0
+        if y > TALL - SKIN && !over_drain && y < TALL + 1.0 { y = TALL - SKIN }
+        if y > TALL { x = x.clamp(mid - 7.0, mid + 7.0) }
+        y = std.f32.max(y, -5.0)
+        let vx = (x - w.ox[i]) * (1.0 - grip)
+        let vy = (y - w.oy[i]) * (1.0 - grip)
+        let speed = (vx * vx + vy * vy).sqrt()
+        if speed > FASTEST {
+            vx *= FASTEST / speed
+            vy *= FASTEST / speed
+        }
+        w.px[i] = x
+        w.py[i] = y
+        w.vx[i] = vx
+        w.vy[i] = vy
+    }
+}
+
+/// Viscosity: each drop shares a little velocity with its neighbours.
+fn World.thicken(mut w: World) {
+    for i in 0..w.count() {
+        let x = w.px[i]
+        let y = w.py[i]
+        let c = w.key[i].to_u64()
+        for r in 1..3u64 {
+            let first = if r == 1 { c } else { c + CW - 1 }
+            let past = if r == 1 { c + 2 } else { c + CW + 2 }
+            for j in w.head[first].to_u64()..w.head[past].to_u64() {
+                if j > i {
+                    let dx = w.px[j] - x
+                    let dy = w.py[j] - y
+                    let d2 = dx * dx + dy * dy
+                    if d2 < REACH * REACH {
+                        let share = SYRUP * (1.0 - d2.sqrt() / REACH)
+                        let ex = (w.vx[j] - w.vx[i]) * share
+                        let ey = (w.vy[j] - w.vy[i]) * share
+                        w.vx[i] += ex
+                        w.vy[i] += ey
+                        w.vx[j] -= ex
+                        w.vy[j] -= ey
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ── Stains ─────────────────────────────────────────────────────────────────────────────────────
+
+fn World.wet(mut w: World, x: f32, y: f32) {
+    if x < 1.0 || y < 1.0 || x > 198.0 || y > 98.0 { return }
+    let i = (y * FINE).to_u64() * GW + (x * FINE).to_u64()
+    w.stain[i] = std.f32.min(w.stain[i] + 0.05, 1.6)
+}
+
+@overflow(wrap)
+fn grain(x: u64) -> f32 {
+    let h = x * 0x9E3779B97F4A7C15
+    ((h ^ (h >> 29)) & 1023).to_f32() / 1023.0
+}
+
+/// Lets stains run down the faces of the letters, faster in some columns than others.
+fn World.creep(mut w: World) {
+    for yy in 1..GH - 1 {
+        let y = GH - 1 - yy
+        for x in 1..GW - 1 {
+            let i = y * GW + x
+            let s = w.stain[i]
+            if s > 0.02 {
+                if w.sdf[i] > 0.6 {
+                    w.stain[i] = 0.0
+                } else {
+                    let lane = grain(x / 2)
+                    let run = 0.02 + 0.34 * lane * lane * lane
+                    if s > 0.18 {
+                        let flow = (s - 0.18) * run
+                        w.stain[i] = s - flow
+                        w.stain[i + GW] += flow
+                    }
+                    let side = (w.stain[i - 1] + w.stain[i + 1]) * 0.5
+                    w.stain[i] += (side - w.stain[i]) * 0.002 - 0.0018
+                }
+            }
+        }
+    }
+}
+
+// ── Proof of sameness ──────────────────────────────────────────────────────────────────────────
+
+/// A fingerprint of every drop's exact position. The same seed must give the same fingerprint on
+/// every machine, native or WebAssembly.
+@overflow(wrap)
+pub fn World.fingerprint(w: World) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for i in 0..w.count() {
+        h = (h ^ w.px[i].to_bits().to_u64()) * 0x100000001b3
+        h = (h ^ w.py[i].to_bits().to_u64()) * 0x100000001b3
+    }
+    h
+}
+
+/// Checks the laws of this world: every drop poured is alive or drained, and none has left it.
+pub fn World.lawful(w: World) -> bool {
+    if w.poured != w.n + w.drained { return false }
+    for i in 0..w.count() {
+        let x = w.px[i]
+        let y = w.py[i]
+        if !x.is_finite() || !y.is_finite() || !w.vx[i].is_finite() || !w.vy[i].is_finite() { return false }
+        if x < 0.0 || x > w.w || y < -6.0 || y > TALL + 6.0 { return false }
+    }
+    true
+}

@@ -1,0 +1,258 @@
+/// Turns the drops into a thick, glossy liquid, one pixel at a time and all on the CPU.
+///
+/// Each drop adds a soft bump to a height field. Where the bumps pile past a threshold there is
+/// liquid, and the slope of the pile gives the light something to catch.
+namespace bloodfall.draw
+
+/// The largest picture: 960 by 540, or any shape with no more pixels.
+pub const PIXELS: u64 = 518400
+
+/// Cells of working memory a picture needs. The height field has spare cells so that a row of
+/// four can hang over the end. The kept background has one more, a stamp of what it was drawn for.
+pub const FIELD: u64 = PIXELS + 8
+pub const ROOM: u64 = PIXELS + 1
+
+const SPREAD: f32 = 2.35
+const EDGE: f32 = 0.52
+/// Above this height `dome` is level: `EDGE + 1 / 0.42`, rounded up.
+const FULL: f32 = 2.902
+
+@derive(Copy)
+pub struct Rgb { r: f32, g: f32, b: f32 }
+
+@inline
+fn rgb(r: f32, g: f32, b: f32) -> Rgb { Rgb { r, g, b } }
+
+@inline
+fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
+    Rgb { r: a.r + (b.r - a.r) * t, g: a.g + (b.g - a.g) * t, b: a.b + (b.b - a.b) * t }
+}
+
+@inline
+fn times(a: Rgb, k: f32) -> Rgb { Rgb { r: a.r * k, g: a.g * k, b: a.b * k } }
+
+@inline
+fn ramp(lo: f32, hi: f32, x: f32) -> f32 {
+    let t = ((x - lo) / (hi - lo)).clamp(0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// What is in the pipes. The refinement means every `match` on it can list four cases and stop.
+pub type Liquid = u8 where self <= 3
+
+@derive(Copy)
+pub struct Ink { deep: Rgb, body: Rgb, glow: Rgb, shine: Rgb, room: Rgb }
+
+pub fn ink(liquid: Liquid) -> Ink {
+    match liquid {
+        0 => Ink { // blood
+            deep: rgb(0.20, 0.005, 0.015), body: rgb(0.56, 0.012, 0.030), glow: rgb(0.86, 0.045, 0.045),
+            shine: rgb(1.0, 0.86, 0.82), room: rgb(0.070, 0.026, 0.030),
+        }
+        1 => Ink { // absinthe
+            deep: rgb(0.03, 0.15, 0.03), body: rgb(0.22, 0.55, 0.07), glow: rgb(0.62, 0.92, 0.20),
+            shine: rgb(0.97, 1.0, 0.86), room: rgb(0.024, 0.052, 0.034),
+        }
+        2 => Ink { // mercury
+            deep: rgb(0.10, 0.11, 0.13), body: rgb(0.42, 0.45, 0.50), glow: rgb(0.80, 0.84, 0.90),
+            shine: rgb(1.0, 1.0, 1.0), room: rgb(0.036, 0.040, 0.050),
+        }
+        3 => Ink { // amber phosphor
+            deep: rgb(0.24, 0.08, 0.00), body: rgb(0.80, 0.36, 0.01), glow: rgb(1.00, 0.66, 0.12),
+            shine: rgb(1.0, 0.97, 0.80), room: rgb(0.056, 0.036, 0.016),
+        }
+    }
+}
+
+/// Piles every drop into the field, four pixels at a time.
+fn splat(w: bloodfall.sim.World, mut f: [f32], wide: u64, high: u64, scale: f32) {
+    for i in 0..wide * high + 8 { f[i] = 0.0 }
+    let reach = SPREAD * scale
+    let inv = 1.0 / (reach * reach)
+    let last_x = (wide - 1).to_f32()
+    let last_y = (high - 1).to_f32()
+    let zero = std.simd.f32x4.splat(0.0)
+    let falloff = std.simd.f32x4.splat(inv)
+    for i in 0..w.count() {
+        let cx = w.px[i] * scale - 0.5
+        let cy = w.py[i] * scale - 0.5
+        let y0 = std.f32.max((cy - reach).ceil(), 0.0)
+        let y1 = std.f32.min((cy + reach).floor(), last_y)
+        if y1 >= y0 && cx + reach >= 0.0 && cx - reach <= last_x {
+            for y in y0.to_u64()..=y1.to_u64() {
+                let dy = y.to_f32() - cy
+                let left = reach * reach - dy * dy
+                let half = std.f32.max(left, 0.0).sqrt()
+                let xa = std.f32.max((cx - half).ceil(), 0.0)
+                let xb = std.f32.min((cx + half).floor(), last_x)
+                if xb >= xa {
+                    let from = xa - cx
+                    let dx = std.simd.f32x4.from_array([from, from + 1.0, from + 2.0, from + 3.0])
+                    let rest = std.simd.f32x4.splat(left * inv)
+                    let at = y * wide + xa.to_u64()
+                    let past = y * wide + xb.to_u64()
+                    let four = std.simd.f32x4.splat(4.0)
+                    while at <= past {
+                        // Lanes beyond the drop's edge come out as zero, so they change nothing.
+                        let k = rest.sub(dx.mul(dx).mul(falloff)).max(zero)
+                        std.simd.f32x4.load_slice(f, at).add(k.mul(k)).store_slice(mut f, at)
+                        dx = dx.add(four)
+                        at += 4
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The rounded profile of the liquid: steep at the rim, flat inside.
+@inline
+fn dome(f: f32) -> f32 {
+    let t = 1.0 - ((f - EDGE) * 0.42).clamp(0.0, 1.0)
+    1.0 - t * t * t
+}
+
+@inline
+fn byte(x: f32) -> u8 { (x * 255.0 + 0.5).clamp(0.0, 255.0).to_u8() }
+
+/// How stained the letter is at a point, blended between cells so runs have smooth sides.
+fn stain(w: bloodfall.sim.World, x: f32, y: f32) -> f32 {
+    let gx = (x * bloodfall.sim.FINE - 0.5).clamp(0.0, 298.0)
+    let gy = (y * bloodfall.sim.FINE - 0.5).clamp(0.0, 148.0)
+    let ix = gx.to_u64()
+    let iy = gy.to_u64()
+    let fx = gx - ix.to_f32()
+    let fy = gy - iy.to_f32()
+    let i = iy * bloodfall.sim.GW + ix
+    let top = w.stain[i] + (w.stain[i + 1] - w.stain[i]) * fx
+    let j = i + bloodfall.sim.GW
+    let bottom = w.stain[j] + (w.stain[j + 1] - w.stain[j]) * fx
+    top + (bottom - top) * fy
+}
+
+@inline
+fn pack(c: Rgb) -> u32 {
+    byte(c.r).to_u32() | (byte(c.g).to_u32() << 8) | (byte(c.b).to_u32() << 16) | 0xFF000000
+}
+
+/// The empty room: a dim pool of light behind the word.
+@inline
+fn room(look: Ink, u: f32, v: f32) -> Rgb {
+    let fade = 1.0 - std.f32.min(u * u * 2.6 + (v - 0.42) * (v - 0.42) * 2.2, 0.92)
+    times(look.room, 0.35 + 1.25 * fade * fade)
+}
+
+/// Draws the world into `out`, one RGBA pixel to a `u32`, red in the low byte. Does nothing if the picture is too large or `out` too
+/// small for it.
+pub fn render(w: bloodfall.sim.World, mut field: [f32], mut kept: [u32], mut out: [u32], wide: u64, high: u64) {
+    if wide < 4 || high < 4 || wide > 4096 || high > 4096 { return }
+    if wide * high > PIXELS || out.len() < wide * high || field.len() < FIELD || kept.len() < ROOM { return }
+    let scale = high.to_f32() / bloodfall.sim.TALL
+    splat(w, mut field, wide, high, scale)
+    let look = ink(Liquid.check(w.liquid.to_u8()) ?? 0)
+    let unit = 1.0 / scale
+    let drop = std.f32.max(1.6 * scale, 1.0).to_u64()
+    let stamp = (wide * 16384 + high * 4 + w.liquid.to_u64() + 1).to_u32()
+    if kept[PIXELS] != stamp {
+        for y in 0..high {
+            for x in 0..wide {
+                let u = (x.to_f32() + 0.5) / wide.to_f32() - 0.5
+                kept[y * wide + x] = pack(room(look, u, (y.to_f32() + 0.5) / high.to_f32()))
+            }
+        }
+        kept[PIXELS] = stamp
+    }
+    for y in 0..high {
+        let wy = (y.to_f32() + 0.5) * unit
+        let v = wy / bloodfall.sim.TALL
+        let row = y * wide
+        let grid_y = std.f32.min(wy * bloodfall.sim.FINE, 148.0).to_u64() * bloodfall.sim.GW
+        let depth = ((v - 0.55) * 1.6).clamp(0.0, 0.62)
+        // Deep inside the liquid the surface is level, so the whole row shares one colour.
+        let level = mix(look.body, look.deep, depth)
+        let flat = pack(mix(level, look.glow, 0.27 * (1.0 - depth * 0.7)))
+        for x in 0..wide {
+            let wx = (x.to_f32() + 0.5) * unit
+            let at = row + x
+            let u = wx / w.w - 0.5
+            let f = field[at]
+
+            if f >= FULL && x > 0 && y > 0 && x + 1 < wide && y + 1 < high
+                && field[at - 1] >= FULL && field[at + 1] >= FULL
+                && field[at - wide] >= FULL && field[at + wide] >= FULL {
+                out[at] = flat
+                continue
+            }
+            let over = if y >= drop && x >= drop { field[at - drop * wide - drop] } else { 0.0 }
+
+            // Most pixels are far from a letter, and one look at the nearest cell settles those.
+            let gx = std.f32.min(wx * bloodfall.sim.FINE, 298.0).to_u64()
+            let close = w.sdf[grid_y + gx] < 5.5
+            if !close && f <= EDGE - 0.16 && over <= 0.2 {
+                out[at] = kept[at]
+                continue
+            }
+            let color = room(look, u, v)
+            let shade = ramp(0.2, 1.4, over) * 0.55
+            let wall = if close { w.wall(wx, wy) } else { bloodfall.sim.Wall { d: 100.0, nx: 0.0, ny: 0.0 } }
+            if wall.d < 4.5 {
+                // A soft shadow down and right of each letter.
+                let cast = w.gap(wx - 1.7, wy - 1.9)
+                shade = std.f32.max(shade, (0.75 - cast * 0.42).clamp(0.0, 0.7))
+            }
+            color = times(color, 1.0 - shade)
+
+            let solid = (0.5 - wall.d * scale).clamp(0.0, 1.0)
+            if solid > 0.0 {
+                // Bone, bevelled at the edge and stained where the liquid has run.
+                let rim = (1.0 + wall.d / 1.5).clamp(0.0, 1.0)
+                let lean = rim * rim * 0.95
+                let light = (0.80 - (wall.nx * 0.42 + wall.ny * 0.74) * lean).clamp(0.12, 1.45)
+                let s = stain(w, wx, wy)
+                let sr = stain(w, wx + 0.6, wy)
+                let sd = stain(w, wx, wy + 0.6)
+                let soak = ramp(0.05, 0.17, s)
+                let bone = times(rgb(0.86, 0.81, 0.72), 0.80 + 0.20 * (1.0 - v))
+                let film = mix(look.glow, look.body, (s * 1.6).clamp(0.0, 1.0))
+                let face = times(mix(bone, film, soak * 0.94), light)
+                let wetness = ((s - sr) * 1.2 + (s - sd) * 0.7).clamp(0.0, 1.0) * soak
+                face = mix(face, look.shine, (wetness * 0.5).clamp(0.0, 0.6))
+                // Liquid in front throws its own shadow on the letter.
+                face = times(face, 1.0 - ramp(0.2, 1.4, over) * 0.35)
+                color = mix(color, face, solid)
+            }
+
+            if f > EDGE - 0.16 {
+                let xl = if x > 0 { field[at - 1] } else { f }
+                let xr = if x + 1 < wide { field[at + 1] } else { f }
+                let yu = if y > 0 { field[at - wide] } else { f }
+                let yd = if y + 1 < high { field[at + wide] } else { f }
+                let slope = scale * 0.95
+                let nx = (dome(xl) - dome(xr)) * slope
+                let ny = (dome(yu) - dome(yd)) * slope
+                let inv = 1.0 / (nx * nx + ny * ny + 1.0).sqrt()
+                let nxn = nx * inv
+                let nyn = ny * inv
+                // Light from the upper left. `half` is its half-way vector to the eye.
+                let lit = (-0.46 * nxn - 0.66 * nyn + 0.60 * inv).clamp(0.0, 1.0)
+                let half = (-0.257 * nxn - 0.369 * nyn + 0.893 * inv).clamp(0.0, 1.0)
+                let h2 = half * half
+                let h4 = h2 * h2
+                let h8 = h4 * h4
+                let h16 = h8 * h8
+                let h64 = h16 * h16 * h16 * h16
+                let edge = 1.0 - inv
+                let liquid = level
+                liquid = mix(liquid, look.glow, (lit * lit * 0.75).clamp(0.0, 1.0) * (1.0 - depth * 0.7))
+                // Light leaking through the thin lower rim, as in a real drop.
+                liquid = mix(liquid, look.glow, (edge * nyn * 0.9).clamp(0.0, 0.55))
+                liquid = times(liquid, 1.0 - 0.35 * edge)
+                let spark = h64 * edge.clamp(0.0, 0.25) * 4.0
+                liquid = mix(liquid, look.shine, (spark * 0.95).clamp(0.0, 0.95))
+                color = mix(color, liquid, ramp(EDGE - 0.16, EDGE + 0.16, f))
+            }
+
+            out[at] = pack(color)
+        }
+    }
+}

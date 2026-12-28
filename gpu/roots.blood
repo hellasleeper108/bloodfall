@@ -1,0 +1,32 @@
+/// Never run. The compiler drops what nobody calls, so this calls every kernel once.
+namespace bloodgpu.roots
+
+pub fn main() {
+    let a: Vec<bloodgpu.kernels.P2> = []
+    let b: Vec<bloodgpu.kernels.P2> = []
+    let s: Vec<bloodgpu.kernels.P2> = []
+    let f: Vec<f32> = []
+    let g: Vec<f32> = []
+    let u: Vec<u32> = []
+    let k: Vec<u32> = []
+    let p = bloodgpu.kernels.Params {
+        w: 0.0, tall: 0.0, tilt: 0.0, gap: 0.0, left: 0.0, top: 0.0, size: 0.0, scale: 0.0,
+        columns: 0, cx: 0, cy: 0, gw: 0, gh: 0, wide: 0, high: 0, liquid: 0,
+    }
+    provide { bloodgpu.kernels.Gpu } {
+        bloodgpu.kernels.carve(mut f, u, p)
+        bloodgpu.kernels.soften(mut f, g, p, 1)
+        bloodgpu.kernels.advance(mut a, mut b, s, mut u, mut k, p, 0)
+        bloodgpu.kernels.total(mut u, k, 0, 1)
+        bloodgpu.kernels.settle(mut a, mut b, mut u, s, s, k, 0)
+        bloodgpu.kernels.crowd(mut a, b, u, p)
+        bloodgpu.kernels.relax(mut a, b, s, u, p, 0)
+        bloodgpu.kernels.collide(mut a, mut b, mut f, s, g, p, 0)
+        bloodgpu.kernels.thicken(mut a, b, s, u, p, 0)
+        bloodgpu.kernels.inspect(mut u, a, b, p, 0)
+        bloodgpu.kernels.creep(mut f, g, g, p)
+        bloodgpu.kernels.cover(mut f, a, u, p)
+        bloodgpu.kernels.smear(mut f, g, p, 1, 1)
+        bloodgpu.kernels.shade(mut u, f, f, f, f, f, f, p)
+    }
+}

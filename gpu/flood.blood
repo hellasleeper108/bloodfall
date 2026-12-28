@@ -1,0 +1,324 @@
+/// Runs the kernels: which buffers go to which, in what order.
+namespace bloodgpu.flood
+
+/// The most drops alive at once.
+pub const MAX: u64 = 400000
+pub const TALL: f32 = 800.0
+/// The simulation keeps its own time: this many steps a second, however fast the display is.
+pub const PACE: f32 = 480.0
+/// The widest world, in units, that the neighbour cells allow.
+pub const WIDEST: f32 = 1920.0
+const CELLS: u64 = 262144
+const FRESH: u64 = 24000
+
+struct Kernels {
+    carve: u64, soften: u64, advance: u64, total: u64, settle: u64, crowd: u64, relax: u64,
+    collide: u64, thicken: u64, inspect: u64, creep: u64, cover: u64, smear: u64, shade: u64,
+}
+
+pub struct Flood {
+    k: Kernels
+    p: bloodgpu.kernels.Params
+    /// Drops alive when the last step began, and since the beginning.
+    n: u64
+    poured: u64
+    drained: u64
+    steps: u64
+    open: bool
+    pouring: bool
+    brush_x: f32
+    brush_y: f32
+    rng: u32
+    word: Vec<u8>
+    /// Addresses on the card.
+    params: u64
+    ink: u64
+    at: u64
+    at2: u64
+    old: u64
+    old2: u64
+    speed: u64
+    speed2: u64
+    press: u64
+    key: u64
+    start: u64
+    start2: u64
+    broken: u64
+    sdf: u64
+    sdf2: u64
+    stain: u64
+    stain2: u64
+    mask: u64
+    spare: u64
+    fine: u64
+    broad: u64
+    vast: u64
+    pixels: u64
+    /// Drops waiting to be sent, as x, y pairs of bits.
+    fresh: Vec<u32>
+    fresh_speed: Vec<u32>
+}
+
+pub fn Flood.new() -> Flood needs { bloodgpu.card.Card } {
+    let k = Kernels {
+        carve: bloodgpu.card.Card.kernel(b"bf_carve"), soften: bloodgpu.card.Card.kernel(b"bf_soften"),
+        advance: bloodgpu.card.Card.kernel(b"bf_advance"), total: bloodgpu.card.Card.kernel(b"bf_total"),
+        settle: bloodgpu.card.Card.kernel(b"bf_settle"), crowd: bloodgpu.card.Card.kernel(b"bf_crowd"),
+        relax: bloodgpu.card.Card.kernel(b"bf_relax"), collide: bloodgpu.card.Card.kernel(b"bf_collide"),
+        thicken: bloodgpu.card.Card.kernel(b"bf_thicken"), inspect: bloodgpu.card.Card.kernel(b"bf_inspect"),
+        creep: bloodgpu.card.Card.kernel(b"bf_creep"), cover: bloodgpu.card.Card.kernel(b"bf_cover"),
+        smear: bloodgpu.card.Card.kernel(b"bf_smear"), shade: bloodgpu.card.Card.kernel(b"bf_shade"),
+    }
+    Flood {
+        k,
+        p: bloodgpu.kernels.Params {
+            w: 0.0, tall: TALL, tilt: 0.0, gap: 0.0, left: 0.0, top: 0.0, size: 1.0, scale: 1.0,
+            columns: 0, cx: 0, cy: 0, gw: 0, gh: 0, wide: 0, high: 0, liquid: 0,
+        },
+        n: 0, poured: 0, drained: 0, steps: 0, open: false, pouring: false, brush_x: 0.0, brush_y: 0.0,
+        rng: 1984, word: [],
+        params: bloodgpu.card.Card.alloc(16),
+        ink: bloodgpu.card.Card.alloc(9 * bloodgpu.kernels.INK_WIDE),
+        at: bloodgpu.card.Card.alloc(MAX * 2), at2: bloodgpu.card.Card.alloc(MAX * 2),
+        old: bloodgpu.card.Card.alloc(MAX * 2), old2: bloodgpu.card.Card.alloc(MAX * 2),
+        speed: bloodgpu.card.Card.alloc(MAX * 2), speed2: bloodgpu.card.Card.alloc(MAX * 2),
+        press: bloodgpu.card.Card.alloc(MAX * 2), key: bloodgpu.card.Card.alloc(MAX),
+        start: bloodgpu.card.Card.alloc(CELLS), start2: bloodgpu.card.Card.alloc(CELLS),
+        broken: bloodgpu.card.Card.alloc(1),
+        sdf: 0, sdf2: 0, stain: 0, stain2: 0, mask: 0, spare: 0, fine: 0, broad: 0, vast: 0, pixels: 0,
+        fresh: [], fresh_speed: [],
+    }
+}
+
+fn swap(mut a: u64, mut b: u64) {
+    let t = a
+    a = b
+    b = t
+}
+
+fn Flood.send(f: Flood) needs { bloodgpu.card.Card } {
+    let p = f.p
+    let words: [u32; 16] = [
+        p.w.to_bits(), p.tall.to_bits(), p.tilt.to_bits(), p.gap.to_bits(), p.left.to_bits(), p.top.to_bits(),
+        p.size.to_bits(), p.scale.to_bits(), p.columns, p.cx, p.cy, p.gw, p.gh, p.wide, p.high, p.liquid,
+    ]
+    bloodgpu.card.Card.put(f.params, words)
+}
+
+fn Flood.ground(f: Flood) -> u64 { f.p.gw.to_u64() * f.p.gh.to_u64() }
+fn Flood.area(f: Flood) -> u64 { f.p.wide.to_u64() * f.p.high.to_u64() }
+
+/// Fits the world to a picture of this many pixels. A new shape empties it.
+pub fn Flood.fit(mut f: Flood, wide: u64, high: u64) needs { bloodgpu.card.Card } {
+    if wide.to_u32() == f.p.wide && high.to_u32() == f.p.high { return }
+    let w = std.f32.min(TALL * wide.to_f32() / high.to_f32(), WIDEST)
+    bloodgpu.card.Card.wait()
+    let area = wide * high
+    if area != f.area() {
+        for old in [f.mask, f.spare, f.fine, f.broad, f.vast, f.pixels] { bloodgpu.card.Card.free(old) }
+        f.mask = bloodgpu.card.Card.alloc(area)
+        f.spare = bloodgpu.card.Card.alloc(area)
+        f.fine = bloodgpu.card.Card.alloc(area)
+        f.broad = bloodgpu.card.Card.alloc(area)
+        f.vast = bloodgpu.card.Card.alloc(area)
+        f.pixels = bloodgpu.card.Card.alloc(area)
+    }
+    f.p.wide = wide.to_u32()
+    f.p.high = high.to_u32()
+    f.p.scale = high.to_f32() / TALL
+    if (w - f.p.w).abs() > 0.5 {
+        for old in [f.sdf, f.sdf2, f.stain, f.stain2] { bloodgpu.card.Card.free(old) }
+        f.p.w = w
+        f.p.gw = w.ceil().to_u32()
+        f.p.gh = TALL.to_u32()
+        f.p.cx = (w / bloodgpu.kernels.REACH).to_u32() + 3
+        f.p.cy = ((TALL + 42.0) / bloodgpu.kernels.REACH).to_u32() + 3
+        f.sdf = bloodgpu.card.Card.alloc(f.ground())
+        f.sdf2 = bloodgpu.card.Card.alloc(f.ground())
+        f.stain = bloodgpu.card.Card.alloc(f.ground())
+        f.stain2 = bloodgpu.card.Card.alloc(f.ground())
+        f.n = 0
+        f.poured = 0
+        f.drained = 0
+        f.steps = 0
+        f.open = false
+        f.carve()
+    }
+}
+
+/// The most drops this world holds. Narrow worlds hold fewer, so the pool stays below the word.
+pub fn Flood.limit(f: Flood) -> u64 { std.num.min((f.p.w * 200.0).to_u64(), MAX - FRESH) }
+
+/// Replaces the word with the first twelve characters of `text` that the font can draw.
+pub fn Flood.set_word(mut f: Flood, text: [u8]) needs { bloodgpu.card.Card } {
+    f.word.clear()
+    for raw in text {
+        let c = bloodfall.font.upper(raw)
+        if f.word.len() < bloodfall.sim.LONGEST && (c == ' ' || bloodfall.font.glyph(c).is_some()) { f.word.push(c) }
+    }
+    f.carve()
+}
+
+fn Flood.carve(mut f: Flood) needs { bloodgpu.card.Card } {
+    if f.p.gw == 0 { return }
+    let len = f.word.len()
+    let columns: u64 = if len == 0 { 0 } else { len * 6 - 1 }
+    let bits = Vec.filled<u32>(9 * bloodgpu.kernels.INK_WIDE, 0)
+    for row in 0..7u64 {
+        for col in 0..columns {
+            if bloodfall.font.ink(f.word[col / 6], col % 6, row) { bits[(row + 1) * bloodgpu.kernels.INK_WIDE + col + 1] = 1 }
+        }
+    }
+    let size = std.f32.min(f.p.w * 0.84 / std.f32.max(columns.to_f32(), 1.0), TALL * 0.052)
+    f.p.columns = columns.to_u32()
+    f.p.size = size
+    f.p.left = (f.p.w - columns.to_f32() * size) * 0.5
+    f.p.top = TALL * 0.44 - size * 3.5
+    f.send()
+    bloodgpu.card.Card.put(f.ink, bits)
+    let g = f.ground()
+    bloodgpu.card.Card.run(f.k.carve, g, [f.sdf, g, f.ink, 9 * bloodgpu.kernels.INK_WIDE, f.params])
+    // Blur wider for bigger letters.
+    let rounds = std.num.clamp((size / 7.0).to_u64(), 1, 6)
+    for i in 0..rounds {
+        bloodgpu.card.Card.run(f.k.soften, g, [f.sdf2, g, f.sdf, g, f.params, 1 + i / 2])
+        swap(mut f.sdf, mut f.sdf2)
+    }
+    bloodgpu.card.Card.fill(f.stain, 0, g)
+}
+
+// ── Pouring ────────────────────────────────────────────────────────────────────────────────────
+
+@overflow(wrap)
+fn Flood.random(mut f: Flood) -> f32 {
+    let x = f.rng
+    x = x ^ (x << 13)
+    x = x ^ (x >> 17)
+    x = x ^ (x << 5)
+    f.rng = x
+    (x >> 8).to_f32() / 16777216.0
+}
+
+fn Flood.pour(mut f: Flood, x: f32, y: f32, vy: f32) {
+    if f.n + f.fresh.len() / 2 >= f.limit() || f.fresh.len() / 2 >= FRESH { return }
+    f.fresh.push(std.f32.clamp(x, 1.1, f.p.w - 1.1).to_bits())
+    f.fresh.push(y.to_bits())
+    f.fresh_speed.push(0)
+    f.fresh_speed.push(vy.to_bits())
+}
+
+/// Makes the drops that fall in the next `count` steps: one row a step from each spout.
+fn Flood.emit(mut f: Flood, count: u64) needs { bloodgpu.card.Card } {
+    let fall: f32 = 1.15
+    for row in 0..count {
+        let t = (f.steps + row).to_f32() / PACE
+        for s in 0..5u64 {
+            let k = s.to_f32()
+            // Each spout wanders, swells and thins, so the streams break into ropes and beads.
+            let x = 0.12 + 0.19 * k + 0.10 * (t * (0.37 - 0.05 * k) + k * 1.9).sin() + 0.04 * (t * 0.9 + k * 2.7).sin()
+            let flow = 0.5 + 0.5 * (t * (0.8 + k * 0.23) + k * 2.1).sin() + 0.25 * (t * (3.1 + k * 0.7)).sin()
+            let drops = (std.f32.clamp(flow, 0.0, 1.0) * 15.0).to_u64()
+            for d in 0..drops {
+                let across = (d.to_f32() - (drops.to_f32() - 1.0) * 0.5) * 1.15
+                let jitter = (f.random() - 0.5) * 0.3
+                f.pour(x * f.p.w + across + jitter, -6.0 - row.to_f32() * fall, fall)
+            }
+        }
+        if f.pouring {
+            for _ in 0..34 {
+                let dx = (f.random() + f.random() - 1.0) * 26.0
+                let dy = (f.random() + f.random() - 1.0) * 26.0
+                f.pour(f.brush_x + dx, std.f32.clamp(f.brush_y + dy, -20.0, TALL - 2.0), 0.4)
+            }
+        }
+    }
+    let new = f.fresh.len() / 2
+    if new > 0 {
+        bloodgpu.card.Card.put(f.at + f.n * 8, f.fresh)
+        bloodgpu.card.Card.put(f.speed + f.n * 8, f.fresh_speed)
+        f.fresh.clear()
+        f.fresh_speed.clear()
+        f.n += new
+        f.poured += new
+    }
+}
+
+// ── A step ─────────────────────────────────────────────────────────────────────────────────────
+
+fn Flood.step(mut f: Flood) needs { bloodgpu.card.Card } {
+    let n = f.n
+    let m = MAX
+    // One entry past the grave, so that every cell has an end.
+    let cells = f.p.cx.to_u64() * f.p.cy.to_u64() + 2
+    bloodgpu.card.Card.fill(f.start, 0, cells)
+    bloodgpu.card.Card.run(f.k.advance, n, [f.at, m, f.old, m, f.speed, m, f.key, m, f.start, CELLS, f.params, n])
+    let stride: u64 = 1
+    for _ in 0..6 {
+        bloodgpu.card.Card.run(f.k.total, cells, [f.start2, CELLS, f.start, CELLS, cells, stride])
+        swap(mut f.start, mut f.start2)
+        stride *= 8
+    }
+    bloodgpu.card.Card.run(f.k.settle, n, [f.at2, m, f.old2, m, f.start, CELLS, f.at, m, f.old, m, f.key, m, n])
+    bloodgpu.card.Card.run(f.k.crowd, n, [f.press, m, f.at2, m, f.start, CELLS, f.params])
+    bloodgpu.card.Card.run(f.k.relax, n, [f.at, m, f.at2, m, f.press, m, f.start, CELLS, f.params, n])
+    let g = f.ground()
+    bloodgpu.card.Card.run(f.k.collide, n, [f.at, m, f.speed2, m, f.stain, g, f.old2, m, f.sdf, g, f.params, n])
+    // `at2` is where the cells were counted, so it is what the neighbour search must use.
+    bloodgpu.card.Card.run(f.k.thicken, n, [f.speed, m, f.speed2, m, f.at2, m, f.start, CELLS, f.params, n])
+    if f.steps % 2 == 0 {
+        bloodgpu.card.Card.run(f.k.creep, g, [f.stain2, g, f.stain, g, f.sdf, g, f.params])
+        swap(mut f.stain, mut f.stain2)
+    }
+    f.steps += 1
+}
+
+/// Advances the world by `count` steps.
+pub fn Flood.run(mut f: Flood, count: u64) needs { bloodgpu.card.Card } {
+    if count == 0 { return }
+    f.emit(count)
+    if f.n > f.limit() * 24 / 25 { f.open = true }
+    if f.n < f.limit() / 4 { f.open = false }
+    f.p.gap = if f.open { 60.0 } else { 0.0 }
+    f.send()
+    for _ in 0..count { f.step() }
+    // Drops in the grave were sorted to the end, so forgetting them is only a matter of counting.
+    let alive: [u32; 1] = [0]
+    let grave = f.p.cx.to_u64() * f.p.cy.to_u64()
+    bloodgpu.card.Card.get(mut alive, f.start + grave * 4)
+    let left = std.num.min(alive[0].to_u64(), f.n)
+    f.drained += f.n - left
+    f.n = left
+}
+
+/// How many drops break the rules. Always 0, or there is a bug.
+pub fn Flood.broken(f: Flood) -> u64 needs { bloodgpu.card.Card } {
+    let count: [u32; 1] = [0]
+    f.send()
+    bloodgpu.card.Card.fill(f.broken, 0, 1)
+    bloodgpu.card.Card.run(f.k.inspect, f.n, [f.broken, 1, f.at, MAX, f.speed, MAX, f.params, f.n])
+    bloodgpu.card.Card.get(mut count, f.broken)
+    count[0].to_u64()
+}
+
+// ── A picture ──────────────────────────────────────────────────────────────────────────────────
+
+fn Flood.blur(f: Flood, from: u64, to: u64, reach: f32) needs { bloodgpu.card.Card } {
+    let a = f.area()
+    let r = std.f32.max(reach * f.p.scale, 1.0).to_u64()
+    bloodgpu.card.Card.run(f.k.smear, a, [f.spare, a, from, a, f.params, 1, r])
+    bloodgpu.card.Card.run(f.k.smear, a, [to, a, f.spare, a, f.params, f.p.wide.to_u64(), r])
+}
+
+/// Draws the world into `pixels` on the card.
+pub fn Flood.draw(f: Flood) needs { bloodgpu.card.Card } {
+    let a = f.area()
+    let g = f.ground()
+    f.send()
+    bloodgpu.card.Card.run(f.k.cover, a, [f.mask, a, f.at2, MAX, f.start, CELLS, f.params])
+    f.blur(f.mask, f.fine, 2.2)
+    f.blur(f.mask, f.broad, 6.5)
+    f.blur(f.broad, f.vast, 20.0)
+    bloodgpu.card.Card.run(f.k.shade, a, [
+        f.pixels, a, f.mask, a, f.fine, a, f.broad, a, f.vast, a, f.sdf, g, f.stain, g, f.params,
+    ])
+}
